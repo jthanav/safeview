@@ -18,6 +18,9 @@ pub struct NetFrame {
 }
 
 pub struct CamConfig {
+    /// Set by the app while this camera is on screen in Live View: play video instead of stills.
+    pub video: Arc<AtomicBool>,
+    pub hd: Arc<AtomicBool>,
     pub device_id: u32,
     pub host: String,
     pub user: String,
@@ -320,7 +323,8 @@ mod tests {
     }
 }
 
-/// Starts a background fetch loop; set `stop` to end it.
+/// Starts a background loop; set `stop` to end it.
+/// On screen + ffmpeg present → RTSP video at ~15 fps; otherwise a still picture each second.
 pub fn spawn(cfg: CamConfig, tx: Sender<NetFrame>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let agent = ureq::AgentBuilder::new()
@@ -328,7 +332,25 @@ pub fn spawn(cfg: CamConfig, tx: Sender<NetFrame>, stop: Arc<AtomicBool>) {
             .timeout(Duration::from_secs(6))
             .build();
         let mut nc = 1u32;
+        // After the video fails, use stills for a while before trying video again.
+        let mut video_retry_at = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
+            let want_video = cfg.video.load(Ordering::Relaxed) && std::time::Instant::now() >= video_retry_at;
+            if let (true, Some(ff)) = (want_video, crate::video::ffmpeg_path()) {
+                let hd = cfg.hd.load(Ordering::Relaxed);
+                let url = crate::video::live_url(&cfg.host, &cfg.user, &cfg.password, cfg.channel, hd);
+                let (stop2, video2, hd2) = (stop.clone(), cfg.video.clone(), cfg.hd.clone());
+                let keep = move || !stop2.load(Ordering::Relaxed) && video2.load(Ordering::Relaxed) && hd2.load(Ordering::Relaxed) == hd;
+                let id = cfg.device_id;
+                let r = crate::video::play(&ff, &url, hd, keep, |img| tx.send(NetFrame { device_id: id, result: Ok(img) }).is_ok());
+                match r {
+                    Ok(_) => continue,
+                    Err(_) => {
+                        // Stills keep the picture going; video is tried again in 20 s.
+                        video_retry_at = std::time::Instant::now() + Duration::from_secs(20);
+                    }
+                }
+            }
             let result = fetch_once(&agent, &cfg, nc);
             nc = nc.wrapping_add(1);
             let failed = result.is_err();
@@ -338,6 +360,10 @@ pub fn spawn(cfg: CamConfig, tx: Sender<NetFrame>, stop: Arc<AtomicBool>) {
             let wait = if failed { REFRESH_MS * 3 } else { REFRESH_MS };
             let mut waited = 0;
             while waited < wait && !stop.load(Ordering::Relaxed) {
+                // Switch to video as soon as the camera is put on screen.
+                if cfg.video.load(Ordering::Relaxed) && std::time::Instant::now() >= video_retry_at && !failed {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(100));
                 waited += 100;
             }
