@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
+mod bills_tab;
 mod dialogs;
 mod home;
 mod live;
@@ -53,6 +54,28 @@ fn fmt_time(lsec: i64, f: &str) -> String {
         .unwrap_or_default()
 }
 
+/// egui's own fonts have no Thai letters (customer names show as boxes);
+/// add the first Thai font found on this computer as a fallback.
+fn add_thai_font(ctx: &egui::Context) {
+    const CANDIDATES: [&str; 8] = [
+        "C:\\Windows\\Fonts\\LeelawUI.ttf",
+        "C:\\Windows\\Fonts\\leelawad.ttf",
+        "C:\\Windows\\Fonts\\tahoma.ttf",
+        "/System/Library/Fonts/Supplemental/Ayuthaya.ttf",
+        "/System/Library/Fonts/Thonburi.ttc",
+        "/Library/Fonts/Thonburi.ttc",
+        "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+    ];
+    let Some(bytes) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else { return };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("thai".into(), Arc::new(egui::FontData::from_owned(bytes)));
+    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(fam).or_default().push("thai".into());
+    }
+    ctx.set_fonts(fonts);
+}
+
 fn full_uv() -> Rect {
     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
 }
@@ -82,6 +105,7 @@ enum Tab {
     Home,
     Live,
     Playback,
+    Bills,
     Messages,
     Me,
 }
@@ -200,6 +224,7 @@ pub struct App {
     pb_last_render: f64,
     /// Network camera recordings being played, one per playback window.
     pb_net: Vec<Option<PbNet>>,
+    bills: bills_tab::BillsState,
     pb_month: (i32, u32),
     // messages
     msgs: Vec<Msg>,
@@ -234,6 +259,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
+        add_thai_font(&cc.egui_ctx);
         let mut visuals = egui::Visuals::light();
         visuals.panel_fill = BG;
         visuals.window_fill = CARD;
@@ -291,6 +317,7 @@ impl App {
             pb_img: vec![None; MAX_PLAYBACK_WINDOWS],
             pb_last_render: 0.0,
             pb_net: (0..MAX_PLAYBACK_WINDOWS).map(|_| None).collect(),
+            bills: Default::default(),
             pb_month: (1970, 1),
             msgs: Vec::new(),
             msgs_built: 0.0,
@@ -330,6 +357,7 @@ impl App {
         app.tab = match std::env::var("SAFEVIEW_TAB").as_deref() {
             Ok("live") => Tab::Live,
             Ok("playback") => Tab::Playback,
+            Ok("bills") => Tab::Bills,
             Ok("messages") => {
                 app.sel_msg = app.msgs.first().map(|m| m.id.clone());
                 Tab::Messages
@@ -739,6 +767,7 @@ impl App {
                     (Tab::Home, "🏠", "Home"),
                     (Tab::Live, "📹", "Live View"),
                     (Tab::Playback, "⏪", "Playback"),
+                    (Tab::Bills, "🧾", "Bills"),
                     (Tab::Messages, "🔔", "Messages"),
                     (Tab::Me, "👤", "Me"),
                 ];
@@ -869,6 +898,7 @@ impl eframe::App for App {
             Tab::Home => self.ui_home(ui),
             Tab::Live => self.ui_live(ui),
             Tab::Playback => self.ui_playback(ui),
+            Tab::Bills => self.ui_bills(ui),
             Tab::Messages => self.ui_messages(ui, ctx),
             Tab::Me => self.ui_me(ui, ctx),
         });

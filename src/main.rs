@@ -5,6 +5,7 @@ mod model;
 mod netcam;
 mod scene;
 mod video;
+mod bills;
 
 use std::path::PathBuf;
 

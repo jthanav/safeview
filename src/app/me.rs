@@ -66,6 +66,44 @@ impl App {
                     ui.radio_value(&mut s.default_hd, false, "Basic");
                 });
             });
+            let mut cc = self.saved.ccos.clone();
+            let cams: Vec<(u32, String)> = self.saved.devices.iter().filter(|d| d.is_camera()).map(|d| (d.id, d.name.clone())).collect();
+            card(ui, "CC.OS", |ui| {
+                egui::Grid::new("ccos").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+                    ui.label("Address");
+                    ui.add(TextEdit::singleline(&mut cc.url).desired_width(280.0));
+                    ui.end_row();
+                    ui.label("Key");
+                    ui.add(TextEdit::singleline(&mut cc.token).password(true).desired_width(280.0));
+                    ui.end_row();
+                    ui.label("Branch");
+                    ui.add(TextEdit::singleline(&mut cc.branch).desired_width(60.0)).on_hover_text("1 = Pak Chong · empty = all branches");
+                    ui.end_row();
+                    ui.label("Cashier camera");
+                    let name = cc.cashier_cam.and_then(|id| cams.iter().find(|c| c.0 == id)).map(|c| c.1.clone()).unwrap_or_else(|| "—".into());
+                    ComboBox::from_id_salt("cashier_cam").width(260.0).selected_text(name).show_ui(ui, |ui| {
+                        for (id, n) in &cams {
+                            ui.selectable_value(&mut cc.cashier_cam, Some(*id), n);
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Clip starts");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut cc.before_secs).range(0..=600));
+                        ui.label("seconds before the bill");
+                    });
+                    ui.end_row();
+                });
+                ui.label(RichText::new("Bills come from CC.OS; the key is set by the CC.OS administrator.").size(12.0).color(MUTED));
+            });
+            if cc != self.saved.ccos {
+                let reload = cc.url != self.saved.ccos.url || cc.token != self.saved.ccos.token || cc.branch != self.saved.ccos.branch;
+                self.saved.ccos = cc;
+                self.dirty = true;
+                if reload {
+                    self.bills.loaded_once = false;
+                }
+            }
             let cur = &self.saved.settings;
             if s.profile_name != cur.profile_name || s.notifications != cur.notifications || s.silenced != cur.silenced || s.default_hd != cur.default_hd {
                 if s.default_hd != cur.default_hd {
