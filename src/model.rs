@@ -386,6 +386,27 @@ pub struct Saved {
     pub read_before: i64,
     pub cleared_before: i64,
     pub settings: Settings,
+    #[serde(default)]
+    pub ccos: CcosSettings,
+}
+
+/// Where to read bills (CC.OS) and which camera films the cashier.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CcosSettings {
+    pub url: String,
+    pub token: String,
+    /// CC.OS branch id (1 = Pak Chong); empty = all branches.
+    pub branch: String,
+    pub cashier_cam: Option<u32>,
+    /// Start the clip this many seconds before the bill was closed.
+    pub before_secs: i64,
+}
+
+impl Default for CcosSettings {
+    fn default() -> Self {
+        CcosSettings { url: "https://cherdchai-os.vercel.app".into(), token: String::new(), branch: "1".into(), cashier_cam: None, before_secs: 60 }
+    }
 }
 
 pub fn demo_devices() -> Vec<Device> {
@@ -427,6 +448,7 @@ impl Saved {
             read_before: now - now.rem_euclid(86400),
             cleared_before: 0,
             settings: Settings::default(),
+            ccos: CcosSettings::default(),
         }
     }
 }
