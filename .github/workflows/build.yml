@@ -6,6 +6,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     strategy:
@@ -35,7 +38,27 @@ jobs:
           Get-ChildItem dist
       - name: Package (Mac)
         if: runner.os == 'macOS'
-        run: mkdir dist && cp target/release/safeview dist/
+        run: mkdir dist && cp target/release/safeview dist/ && chmod +x dist/safeview
+      - name: Zip for download page
+        shell: bash
+        run: |
+          cd dist
+          if [ "$RUNNER_OS" = "Windows" ]; then 7z a ../SafeView-windows.zip . >/dev/null; else zip -r ../SafeView-mac.zip . >/dev/null; fi
+      - name: Publish to the "latest" download page (main only)
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: SafeView ล่าสุด
+          prerelease: false
+          make_latest: true
+          body: |
+            ดาวน์โหลด SafeView ตัวล่าสุด (อัปเดตเองทุกครั้งที่แก้โค้ด)
+            - Windows: SafeView-windows.zip → แตก zip → เปิด safeview.exe (มี ffmpeg ในตัว)
+            - Mac: SafeView-mac.zip → แตก zip → คลิกขวาที่ safeview → Open (ครั้งแรก) · วิดีโอลื่นต้องมี ffmpeg (brew install ffmpeg) ไม่มี = ภาพนิ่งวินาทีละภาพ
+            commit ${{ github.sha }}
+          files: SafeView-*.zip
+          overwrite_files: true
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
