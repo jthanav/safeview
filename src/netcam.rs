@@ -100,28 +100,43 @@ fn read_body(resp: ureq::Response) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-pub fn fetch_once(agent: &ureq::Agent, cfg: &CamConfig, nc: u32) -> Result<ColorImage, String> {
-    let url = snapshot_url(&cfg.host, &cfg.path, cfg.channel);
+fn full_url(host: &str, path: &str) -> String {
+    let host = host.trim().trim_end_matches('/');
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    if host.starts_with("http://") || host.starts_with("https://") {
+        format!("{host}{path}")
+    } else {
+        format!("http://{host}{path}")
+    }
+}
+
+/// GET with Basic or Digest sign-in (asks once without, then answers the challenge).
+pub fn get_bytes(agent: &ureq::Agent, url: &str, user: &str, pass: &str, nc: u32) -> Result<Vec<u8>, String> {
     let uri = url
         .splitn(4, '/')
         .nth(3)
         .map(|p| format!("/{p}"))
         .unwrap_or_else(|| "/".into());
-    let bytes = match agent.get(&url).call() {
-        Ok(r) => read_body(r)?,
+    match agent.get(url).call() {
+        Ok(r) => read_body(r),
         Err(ureq::Error::Status(401, r)) => {
             let challenge = r.header("WWW-Authenticate").unwrap_or("").to_string();
-            let auth = auth_header(&challenge, &cfg.user, &cfg.password, &uri, nc);
-            match agent.get(&url).set("Authorization", &auth).call() {
-                Ok(r) => read_body(r)?,
-                Err(ureq::Error::Status(401, _)) => return Err("Wrong user name or password.".into()),
-                Err(ureq::Error::Status(c, _)) => return Err(format!("The camera answered with error {c}.")),
-                Err(e) => return Err(format!("Device connection exception: {e}")),
+            let auth = auth_header(&challenge, user, pass, &uri, nc);
+            match agent.get(url).set("Authorization", &auth).call() {
+                Ok(r) => read_body(r),
+                Err(ureq::Error::Status(401, _)) => Err("Wrong user name or password.".into()),
+                Err(ureq::Error::Status(c, _)) => Err(format!("The device answered with error {c}.")),
+                Err(e) => Err(format!("Device connection exception: {e}")),
             }
         }
-        Err(ureq::Error::Status(c, _)) => return Err(format!("The camera answered with error {c}.")),
-        Err(e) => return Err(format!("Device connection exception: {e}")),
-    };
+        Err(ureq::Error::Status(c, _)) => Err(format!("The device answered with error {c}.")),
+        Err(e) => Err(format!("Device connection exception: {e}")),
+    }
+}
+
+pub fn fetch_once(agent: &ureq::Agent, cfg: &CamConfig, nc: u32) -> Result<ColorImage, String> {
+    let url = snapshot_url(&cfg.host, &cfg.path, cfg.channel);
+    let bytes = get_bytes(agent, &url, &cfg.user, &cfg.password, nc)?;
     let img = image::load_from_memory(&bytes).map_err(|_| "The camera did not send a picture.".to_string())?;
     let img = if img.width() > 1280 {
         img.resize(1280, 1280, image::imageops::FilterType::Triangle)
@@ -133,6 +148,176 @@ pub fn fetch_once(agent: &ureq::Agent, cfg: &CamConfig, nc: u32) -> Result<Color
         [rgba.width() as usize, rgba.height() as usize],
         rgba.as_raw(),
     ))
+}
+
+// ---------- NVR scan (ISAPI) ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NvrChannel {
+    pub id: u32,
+    pub name: String,
+    pub online: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NvrInfo {
+    pub name: String,
+    pub model: String,
+    pub serial: String,
+    /// IP channels of an NVR; one entry (channel 1) for a plain camera.
+    pub channels: Vec<NvrChannel>,
+    pub is_nvr: bool,
+}
+
+/// Text of the first `<tag>…</tag>` (namespace prefixes and attributes allowed).
+pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(p) = xml[from..].find('<') {
+        let at = from + p + 1;
+        let rest = &xml[at..];
+        let end = rest.find('>')?;
+        let head = &rest[..end];
+        from = at + end + 1;
+        if head.starts_with('/') || head.ends_with('/') {
+            continue;
+        }
+        let name = head.split_whitespace().next().unwrap_or("");
+        let local = name.rsplit(':').next().unwrap_or(name);
+        if local == tag {
+            let body = &xml[from..];
+            let close = body.find("</")?;
+            return Some(xml_unescape(body[..close].trim()));
+        }
+    }
+    None
+}
+
+/// Inner text of every `<tag>…</tag>` block.
+pub fn xml_blocks<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let mut from = 0;
+    while let Some(p) = xml[from..].find(&open) {
+        let at = from + p;
+        let after = &xml[at + open.len()..];
+        // Must be the whole tag name, not a longer one (e.g. InputProxyChannelStatus).
+        if !after.starts_with(|c: char| c == '>' || c.is_whitespace()) {
+            from = at + open.len();
+            continue;
+        }
+        let Some(gt) = after.find('>') else { break };
+        let body_start = at + open.len() + gt + 1;
+        let Some(end) = xml[body_start..].find(&close) else { break };
+        out.push(&xml[body_start..body_start + end]);
+        from = body_start + end + close.len();
+    }
+    out
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&")
+}
+
+pub fn parse_channels(xml: &str) -> Vec<NvrChannel> {
+    let mut v: Vec<NvrChannel> = xml_blocks(xml, "InputProxyChannel")
+        .into_iter()
+        .filter_map(|b| {
+            let id = xml_tag(b, "id")?.parse().ok()?;
+            let name = xml_tag(b, "name").unwrap_or_default();
+            let name = if name.is_empty() { format!("Camera {id:02}") } else { name };
+            Some(NvrChannel { id, name, online: None })
+        })
+        .collect();
+    v.sort_by_key(|c| c.id);
+    v
+}
+
+pub fn apply_status(channels: &mut [NvrChannel], xml: &str) {
+    for b in xml_blocks(xml, "InputProxyChannelStatus") {
+        let Some(id) = xml_tag(b, "id").and_then(|s| s.parse::<u32>().ok()) else { continue };
+        let online = xml_tag(b, "online").map(|s| s.eq_ignore_ascii_case("true"));
+        if let Some(c) = channels.iter_mut().find(|c| c.id == id) {
+            c.online = online;
+        }
+    }
+}
+
+/// Asks the device who it is and which cameras it has. Blocking; call off the UI thread.
+pub fn scan(host: &str, user: &str, pass: &str) -> Result<NvrInfo, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout(Duration::from_secs(8))
+        .build();
+    let info = get_bytes(&agent, &full_url(host, "/ISAPI/System/deviceInfo"), user, pass, 1)?;
+    let info = String::from_utf8_lossy(&info).to_string();
+    if xml_tag(&info, "model").is_none() && xml_tag(&info, "deviceName").is_none() {
+        return Err("This does not look like a Hikvision device (no ISAPI answer).".into());
+    }
+    let mut out = NvrInfo {
+        name: xml_tag(&info, "deviceName").unwrap_or_default(),
+        model: xml_tag(&info, "model").unwrap_or_default(),
+        serial: xml_tag(&info, "serialNumber").unwrap_or_default(),
+        ..Default::default()
+    };
+    if let Ok(b) = get_bytes(&agent, &full_url(host, "/ISAPI/ContentMgmt/InputProxy/channels"), user, pass, 2) {
+        out.channels = parse_channels(&String::from_utf8_lossy(&b));
+    }
+    if out.channels.is_empty() {
+        out.channels = vec![NvrChannel { id: 1, name: if out.name.is_empty() { "Camera 01".into() } else { out.name.clone() }, online: Some(true) }];
+    } else {
+        out.is_nvr = true;
+        if let Ok(b) = get_bytes(&agent, &full_url(host, "/ISAPI/ContentMgmt/InputProxy/channels/status"), user, pass, 3) {
+            apply_status(&mut out.channels, &String::from_utf8_lossy(&b));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHANNELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<InputProxyChannelList version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema">
+<InputProxyChannel version="2.0">
+<id>2</id><name>Front</name>
+<sourceInputPortDescriptor><ipAddress>192.168.254.3</ipAddress></sourceInputPortDescriptor>
+</InputProxyChannel>
+<InputProxyChannel version="2.0">
+<id>1</id><name>Cashier &amp; POS</name>
+</InputProxyChannel>
+<InputProxyChannel version="2.0"><id>3</id><name></name></InputProxyChannel>
+</InputProxyChannelList>"#;
+
+    const STATUS: &str = r#"<InputProxyChannelStatusList>
+<InputProxyChannelStatus version="2.0"><id>1</id><online>true</online></InputProxyChannelStatus>
+<InputProxyChannelStatus version="2.0"><id>3</id><online>false</online></InputProxyChannelStatus>
+</InputProxyChannelStatusList>"#;
+
+    #[test]
+    fn parses_channels_sorted_with_names() {
+        let mut ch = parse_channels(CHANNELS);
+        assert_eq!(ch.iter().map(|c| c.id).collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert_eq!(ch[0].name, "Cashier & POS");
+        assert_eq!(ch[2].name, "Camera 03");
+        apply_status(&mut ch, STATUS);
+        assert_eq!(ch[0].online, Some(true));
+        assert_eq!(ch[1].online, None);
+        assert_eq!(ch[2].online, Some(false));
+    }
+
+    #[test]
+    fn reads_device_info() {
+        let x = r#"<DeviceInfo version="2.0" xmlns="x"><deviceName>CC NVR</deviceName><model>DS-7632NXI-K2</model><serialNumber>DS-7632NXI-K20123</serialNumber></DeviceInfo>"#;
+        assert_eq!(xml_tag(x, "model").as_deref(), Some("DS-7632NXI-K2"));
+        assert_eq!(xml_tag(x, "deviceName").as_deref(), Some("CC NVR"));
+    }
+
+    #[test]
+    fn status_block_not_taken_as_channel() {
+        assert!(parse_channels(STATUS).is_empty());
+    }
 }
 
 /// Starts a background fetch loop; set `stop` to end it.
