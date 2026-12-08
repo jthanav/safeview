@@ -68,6 +68,27 @@ impl App {
                     ui.label("Password");
                     ui.add(TextEdit::singleline(&mut f.pass).password(true));
                     ui.end_row();
+                    ui.label("");
+                    ui.horizontal(|ui| {
+                        let busy = f.scanning.is_some();
+                        if ui.add_enabled(!busy && !f.host.trim().is_empty(), egui::Button::new("Find cameras on this NVR")).clicked() {
+                            let slot = Arc::new(std::sync::Mutex::new(None));
+                            let (host, user, pass, out) = (f.host.clone(), f.user.clone(), f.pass.clone(), slot.clone());
+                            let ctx2 = ui.ctx().clone();
+                            std::thread::spawn(move || {
+                                let r = netcam::scan(&host, &user, &pass);
+                                *out.lock().unwrap() = Some(r);
+                                ctx2.request_repaint();
+                            });
+                            f.scanning = Some(slot);
+                            f.found = None;
+                            f.error.clear();
+                        }
+                        if busy {
+                            ui.spinner();
+                        }
+                    });
+                    ui.end_row();
                     ui.label("Channel");
                     ui.add(TextEdit::singleline(&mut f.channel).desired_width(60.0));
                     ui.end_row();
@@ -76,6 +97,53 @@ impl App {
                     ui.end_row();
                 }
             });
+            if let Some(slot) = f.scanning.clone() {
+                if let Some(r) = slot.lock().unwrap().take() {
+                    f.scanning = None;
+                    match r {
+                        Ok(info) => {
+                            f.picks = vec![true; info.channels.len()];
+                            if f.name.trim().is_empty() {
+                                f.name = if info.name.is_empty() { "NVR".into() } else { info.name.clone() };
+                            }
+                            f.found = Some(info);
+                        }
+                        Err(e) => f.error = e,
+                    }
+                }
+            }
+            let mut add_many = false;
+            if let (true, Some(info)) = (f.by_ip, &f.found) {
+                ui.separator();
+                let what = if info.is_nvr { "NVR" } else { "Camera" };
+                ui.label(RichText::new(format!("{what} {} · {} camera(s)", info.model, info.channels.len())).strong());
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    for (i, c) in info.channels.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut f.picks[i], format!("Ch {:02}  {}", c.id, c.name));
+                            match c.online {
+                                Some(true) => ui.label(RichText::new("online").size(11.0).color(GREEN)),
+                                Some(false) => ui.label(RichText::new("offline").size(11.0).color(ACCENT)),
+                                None => ui.label(""),
+                            };
+                        });
+                    }
+                });
+                let n = f.picks.iter().filter(|p| **p).count();
+                if ui.add_enabled(n > 0, primary(&format!("Add {n} selected")).min_size(vec2(130.0, 30.0))).clicked() {
+                    add_many = true;
+                }
+                ui.separator();
+            }
+            if add_many {
+                match self.try_add_scanned(&f) {
+                    Ok(n) => {
+                        self.toast(format!("{n} camera(s) added."), GREEN);
+                        done = true;
+                    }
+                    Err(e) => f.error = e,
+                }
+            }
             if f.by_ip {
                 ui.label(RichText::new("The camera must be on your network and offer still pictures over HTTP. {ch} becomes the channel number.").size(11.0).color(MUTED));
             } else {
@@ -138,6 +206,40 @@ impl App {
         self.dirty = true;
         self.rebuild_messages(true);
         Ok(name.to_string())
+    }
+
+    /// Adds one network camera per ticked NVR channel, skipping ones already added.
+    fn try_add_scanned(&mut self, f: &AddForm) -> Result<usize, String> {
+        let info = f.found.as_ref().ok_or("Please find the cameras first.")?;
+        let host = f.host.trim().to_string();
+        let prefix = f.name.trim();
+        let mut added = 0;
+        for (c, _) in info.channels.iter().zip(&f.picks).filter(|(_, p)| **p) {
+            let exists = self.saved.devices.iter().any(|d| {
+                matches!(&d.kind, DeviceKind::NetCamera { host: h, channel, .. } if h == &host && *channel == c.id)
+            });
+            if exists {
+                continue;
+            }
+            let id = self.saved.next_id;
+            self.saved.next_id += 1;
+            let name = if info.is_nvr && !prefix.is_empty() { format!("{prefix} · {}", c.name) } else { c.name.clone() };
+            self.saved.devices.push(Device {
+                id,
+                name,
+                serial: format!("IP{id:07}"),
+                kind: DeviceKind::NetCamera { host: host.clone(), user: f.user.clone(), password: f.pass.clone(), channel: c.id, path: f.path.clone() },
+                favorite: false,
+                notify: true,
+            });
+            added += 1;
+        }
+        if added == 0 {
+            return Err("These cameras have already been added.".into());
+        }
+        self.dirty = true;
+        self.rebuild_messages(true);
+        Ok(added)
     }
 
     fn ui_device_settings(&mut self, ctx: &egui::Context) {

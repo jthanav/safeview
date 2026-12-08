@@ -113,11 +113,23 @@ struct AddForm {
     channel: String,
     path: String,
     error: String,
+    /// Running "Find cameras" request; the worker thread fills it in.
+    scanning: Option<Arc<std::sync::Mutex<Option<Result<netcam::NvrInfo, String>>>>>,
+    found: Option<netcam::NvrInfo>,
+    picks: Vec<bool>,
 }
 
 impl AddForm {
     fn new() -> Self {
-        AddForm { channel: "1".into(), user: "admin".into(), path: netcam::DEFAULT_PATH.into(), ..Default::default() }
+        // Defaults = the store's NVR (Drive hikvision-snapshot/config.json).
+        AddForm {
+            by_ip: true,
+            channel: "1".into(),
+            host: "192.168.1.100".into(),
+            user: "cctvapi".into(),
+            path: netcam::DEFAULT_PATH.into(),
+            ..Default::default()
+        }
     }
 }
 
