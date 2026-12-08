@@ -202,3 +202,72 @@ mod rtsp_e2e {
         assert_eq!(got, 30);
     }
 }
+
+/// Hikvision recording: channel 1 → track 101, from `start` (local time, written with a Z as the NVR expects).
+pub fn playback_url(host: &str, user: &str, pass: &str, channel: u32, start_lsec: i64) -> String {
+    let t = chrono::DateTime::from_timestamp(start_lsec, 0)
+        .map(|d| d.naive_utc().format("%Y%m%dT%H%M%SZ").to_string())
+        .unwrap_or_default();
+    let auth = if user.is_empty() { String::new() } else { format!("{}:{}@", enc(user), enc(pass)) };
+    format!("rtsp://{auth}{}:{RTSP_PORT}/Streaming/tracks/{channel}01?starttime={t}", bare_host(host))
+}
+
+/// A recording being played in the background; frames arrive on `rx`.
+pub struct Background {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub rx: std::sync::mpsc::Receiver<Result<ColorImage, String>>,
+}
+
+impl Background {
+    /// `frames`: Some(1) = just one picture (paused / seeking), None = keep playing.
+    pub fn start(url: String, hd: bool, frames: Option<u64>) -> Background {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s2 = stop.clone();
+        std::thread::spawn(move || {
+            let Some(ff) = ffmpeg_path() else {
+                let _ = tx.send(Err("ffmpeg was not found next to SafeView.".into()));
+                return;
+            };
+            let mut left = frames;
+            let r = play(&ff, &url, hd, || !s2.load(Ordering::Relaxed), |img| {
+                if tx.send(Ok(img)).is_err() {
+                    return false;
+                }
+                match &mut left {
+                    Some(n) => {
+                        *n -= 1;
+                        *n > 0
+                    }
+                    None => true,
+                }
+            });
+            if let Err(e) = r {
+                if !s2.load(Ordering::Relaxed) {
+                    let _ = tx.send(Err(e));
+                }
+            }
+        });
+        Background { stop, rx }
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod playback_tests {
+    #[test]
+    fn builds_playback_url_in_local_time() {
+        // 2026-12-08 14:30:05 local
+        let t = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap().and_hms_opt(14, 30, 5).unwrap().and_utc().timestamp();
+        assert_eq!(
+            super::playback_url("192.168.1.100", "cctvapi", "pw", 1, t),
+            "rtsp://cctvapi:pw@192.168.1.100:554/Streaming/tracks/101?starttime=20261208T143005Z"
+        );
+    }
+}

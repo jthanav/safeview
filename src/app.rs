@@ -143,6 +143,16 @@ struct DevForm {
     error: String,
 }
 
+struct PbNet {
+    dev: u32,
+    hd: bool,
+    /// Playback time the stream started at, and when (app clock).
+    from: f64,
+    began: f64,
+    single: bool,
+    bg: crate::video::Background,
+}
+
 struct NetCam {
     stop: Arc<AtomicBool>,
     video: Arc<AtomicBool>,
@@ -188,6 +198,8 @@ pub struct App {
     pb_tex: Vec<Option<TextureHandle>>,
     pb_img: Vec<Option<Arc<ColorImage>>>,
     pb_last_render: f64,
+    /// Network camera recordings being played, one per playback window.
+    pb_net: Vec<Option<PbNet>>,
     pb_month: (i32, u32),
     // messages
     msgs: Vec<Msg>,
@@ -278,6 +290,7 @@ impl App {
             pb_tex: vec![None; MAX_PLAYBACK_WINDOWS],
             pb_img: vec![None; MAX_PLAYBACK_WINDOWS],
             pb_last_render: 0.0,
+            pb_net: (0..MAX_PLAYBACK_WINDOWS).map(|_| None).collect(),
             pb_month: (1970, 1),
             msgs: Vec::new(),
             msgs_built: 0.0,
