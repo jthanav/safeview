@@ -1,0 +1,509 @@
+//! Devices, the alarm hub, event schedules and saved state.
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+/// Playback speeds offered by the speed picker (see MECHANICS.md).
+pub const SPEEDS: [(f64, &str); 7] = [
+    (0.125, "1/8X"),
+    (0.25, "1/4X"),
+    (0.5, "1/2X"),
+    (1.0, "1X"),
+    (2.0, "2X"),
+    (4.0, "4X"),
+    (8.0, "8X"),
+];
+pub const DEFAULT_SPEED: usize = 3;
+
+/// Window divisions for live view.
+pub const LAYOUTS: [usize; 5] = [1, 4, 9, 12, 16];
+pub const MAX_LIVE_WINDOWS: usize = 16;
+pub const MAX_PLAYBACK_WINDOWS: usize = 4;
+/// Event messages are kept this many days.
+pub const MESSAGE_DAYS: i64 = 7;
+/// Demo cameras keep recordings this many days.
+pub const RECORDING_DAYS: i64 = 30;
+
+/// Smallest window division that fits `n` cameras, capped at `max`.
+pub fn layout_for(n: usize, max: usize) -> usize {
+    let l = if n <= 1 {
+        1
+    } else if n <= 4 {
+        4
+    } else if n <= 9 {
+        9
+    } else if n <= 12 {
+        12
+    } else {
+        16
+    };
+    l.min(max)
+}
+
+/// Rows and columns of a window division.
+pub fn grid_dims(layout: usize) -> (usize, usize) {
+    match layout {
+        1 => (1, 1),
+        4 => (2, 2),
+        9 => (3, 3),
+        12 => (3, 4),
+        _ => (4, 4),
+    }
+}
+
+pub fn hash64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = x;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+pub struct Rng(u64);
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Rng(hash64(seed))
+    }
+    pub fn next(&mut self) -> u64 {
+        self.0 = hash64(self.0);
+        self.0
+    }
+    pub fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + (self.next() % ((hi - lo).max(1) as u64)) as i64
+    }
+    pub fn f(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub enum DeviceKind {
+    DemoCamera { scene: u8, ptz: bool },
+    NetCamera {
+        host: String,
+        user: String,
+        password: String,
+        channel: u32,
+        path: String,
+    },
+    AlarmHub,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Device {
+    pub id: u32,
+    pub name: String,
+    pub serial: String,
+    pub kind: DeviceKind,
+    pub favorite: bool,
+    pub notify: bool,
+}
+
+impl Device {
+    pub fn is_camera(&self) -> bool {
+        !matches!(self.kind, DeviceKind::AlarmHub)
+    }
+    pub fn is_demo(&self) -> bool {
+        matches!(self.kind, DeviceKind::DemoCamera { .. })
+    }
+    pub fn seed(&self) -> u64 {
+        let mut h = 1469598103934665603u64;
+        for b in self.serial.bytes() {
+            h = (h ^ b as u64).wrapping_mul(1099511628211);
+        }
+        h
+    }
+    pub fn scene(&self) -> u8 {
+        match self.kind {
+            DeviceKind::DemoCamera { scene, .. } => scene,
+            _ => 0,
+        }
+    }
+    pub fn ptz(&self) -> bool {
+        matches!(self.kind, DeviceKind::DemoCamera { ptz: true, .. })
+    }
+    pub fn type_label(&self) -> &'static str {
+        match self.kind {
+            DeviceKind::DemoCamera { ptz: true, .. } => "PTZ camera (demo)",
+            DeviceKind::DemoCamera { .. } => "Camera (demo)",
+            DeviceKind::NetCamera { .. } => "Network camera",
+            DeviceKind::AlarmHub => "Alarm hub (demo)",
+        }
+    }
+}
+
+pub const SCENE_NAMES: [&str; 5] = ["Driveway", "Front door", "Backyard", "Indoor room", "Street"];
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug, Hash)]
+pub enum EventKind {
+    Human,
+    Vehicle,
+    Motion,
+    ZoneAlarm,
+    Armed,
+    Disarmed,
+    Silenced,
+}
+
+impl EventKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            EventKind::Human => "Human detected",
+            EventKind::Vehicle => "Vehicle detected",
+            EventKind::Motion => "Motion detection alarm",
+            EventKind::ZoneAlarm => "Zone alarm",
+            EventKind::Armed => "Armed",
+            EventKind::Disarmed => "Disarmed",
+            EventKind::Silenced => "Alarm silenced",
+        }
+    }
+    pub fn is_camera_event(self) -> bool {
+        matches!(self, EventKind::Human | EventKind::Vehicle | EventKind::Motion)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PlanEvent {
+    pub start: i64,
+    pub dur: i64,
+    pub kind: EventKind,
+}
+
+/// What a demo camera recorded and saw on one day (seconds of the day).
+#[derive(Clone, Debug)]
+pub struct DayPlan {
+    pub segments: Vec<(i64, i64)>,
+    pub events: Vec<PlanEvent>,
+}
+
+pub fn scene_has_road(scene: u8) -> bool {
+    scene == 0 || scene == 4
+}
+
+/// The same seed and day always give the same recordings and events, so live view,
+/// playback and messages agree with each other.
+pub fn day_plan(seed: u64, scene: u8, day: i64) -> DayPlan {
+    let mut r = Rng::new(seed ^ (day as u64).wrapping_mul(0x2545F4914F6CDD1D));
+    // Continuous recording with a few gaps.
+    let gaps = r.range(0, 4);
+    let mut cuts: Vec<(i64, i64)> = (0..gaps)
+        .map(|_| {
+            let s = r.range(0, 86400 - 3000);
+            (s, s + r.range(300, 2400))
+        })
+        .collect();
+    cuts.sort();
+    let mut segments = Vec::new();
+    let mut pos = 0;
+    for (s, e) in cuts {
+        if s > pos {
+            segments.push((pos, s));
+        }
+        pos = pos.max(e);
+    }
+    if pos < 86400 {
+        segments.push((pos, 86400));
+    }
+    let n = r.range(24, 41);
+    let mut events: Vec<PlanEvent> = (0..n)
+        .map(|_| {
+            let roll = r.f();
+            let kind = if roll < 0.45 {
+                EventKind::Human
+            } else if roll < 0.75 && scene_has_road(scene) {
+                EventKind::Vehicle
+            } else if roll < 0.75 {
+                EventKind::Human
+            } else {
+                EventKind::Motion
+            };
+            let dur = match kind {
+                EventKind::Vehicle => r.range(8, 16),
+                _ => r.range(15, 40),
+            };
+            PlanEvent {
+                start: r.range(60, 86400 - 120),
+                dur,
+                kind,
+            }
+        })
+        .collect();
+    events.sort_by_key(|e| e.start);
+    // No overlapping events: keep scenes readable.
+    let mut out: Vec<PlanEvent> = Vec::new();
+    for e in events {
+        if out.last().map_or(true, |l| e.start > l.start + l.dur + 5) {
+            out.push(e);
+        }
+    }
+    DayPlan {
+        segments,
+        events: out,
+    }
+}
+
+pub fn recorded_at(plan: &DayPlan, sod: f64) -> bool {
+    plan.segments
+        .iter()
+        .any(|&(s, e)| sod >= s as f64 && sod < e as f64)
+}
+
+// ---------------------------------------------------------------- alarm hub
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub enum ZoneType {
+    Delayed,
+    Follow,
+    Perimeter,
+    Fire24h,
+}
+
+impl ZoneType {
+    pub fn label(self) -> &'static str {
+        match self {
+            ZoneType::Delayed => "Delayed zone",
+            ZoneType::Follow => "Follow zone (interior)",
+            ZoneType::Perimeter => "Perimeter zone",
+            ZoneType::Fire24h => "24-hour fire zone",
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Zone {
+    pub name: String,
+    pub ztype: ZoneType,
+    pub bypassed: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+pub enum HubMode {
+    Disarmed,
+    Away,
+    Stay,
+}
+
+impl HubMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            HubMode::Disarmed => "Disarmed",
+            HubMode::Away => "Away armed",
+            HubMode::Stay => "Stay armed",
+        }
+    }
+}
+
+/// Does a triggered zone raise an alarm in this mode?
+pub fn zone_alarms(mode: HubMode, z: &Zone) -> bool {
+    if z.ztype == ZoneType::Fire24h {
+        return true;
+    }
+    if z.bypassed {
+        return false;
+    }
+    match mode {
+        HubMode::Disarmed => false,
+        HubMode::Away => true,
+        HubMode::Stay => z.ztype != ZoneType::Follow,
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct HubSaved {
+    pub mode: HubMode,
+    pub zones: Vec<Zone>,
+    pub entry_delay: u32,
+    pub exit_delay: u32,
+    pub last_change: i64,
+}
+
+impl Default for HubSaved {
+    fn default() -> Self {
+        HubSaved {
+            mode: HubMode::Disarmed,
+            zones: vec![
+                Zone { name: "Front door contact".into(), ztype: ZoneType::Delayed, bypassed: false },
+                Zone { name: "Hallway motion".into(), ztype: ZoneType::Follow, bypassed: false },
+                Zone { name: "Kitchen window".into(), ztype: ZoneType::Perimeter, bypassed: false },
+                Zone { name: "Back door contact".into(), ztype: ZoneType::Perimeter, bypassed: false },
+                Zone { name: "Smoke detector".into(), ztype: ZoneType::Fire24h, bypassed: false },
+            ],
+            entry_delay: 30,
+            exit_delay: 30,
+            last_change: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- messages
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct StoredMsg {
+    pub id: String,
+    pub device_id: u32,
+    pub kind: EventKind,
+    pub at: i64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Msg {
+    pub id: String,
+    pub device_id: u32,
+    pub kind: EventKind,
+    pub at: i64,
+    pub text: String,
+    pub read: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Settings {
+    pub profile_name: String,
+    pub notifications: bool,
+    pub silenced: bool,
+    pub default_hd: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            profile_name: "My home".into(),
+            notifications: true,
+            silenced: false,
+            default_hd: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Saved {
+    pub devices: Vec<Device>,
+    pub next_id: u32,
+    pub hub: HubSaved,
+    pub hub_messages: Vec<StoredMsg>,
+    pub read: HashSet<String>,
+    pub deleted: HashSet<String>,
+    pub read_before: i64,
+    pub cleared_before: i64,
+    pub settings: Settings,
+}
+
+pub fn demo_devices() -> Vec<Device> {
+    let cam = |id: u32, name: &str, scene: u8, ptz: bool, serial: &str| Device {
+        id,
+        name: name.into(),
+        serial: serial.into(),
+        kind: DeviceKind::DemoCamera { scene, ptz },
+        favorite: id <= 2,
+        notify: true,
+    };
+    vec![
+        cam(1, "Driveway", 0, false, "SV2041873"),
+        cam(2, "Front Door", 1, false, "SV2041991"),
+        cam(3, "Backyard", 2, false, "SV2042210"),
+        cam(4, "Living Room", 3, false, "SV2042377"),
+        cam(5, "Street PTZ", 4, true, "SV2042468"),
+        Device {
+            id: 6,
+            name: "Alarm Hub".into(),
+            serial: "SV7710352".into(),
+            kind: DeviceKind::AlarmHub,
+            favorite: false,
+            notify: true,
+        },
+    ]
+}
+
+impl Saved {
+    pub fn fresh(now: i64) -> Self {
+        Saved {
+            devices: demo_devices(),
+            next_id: 7,
+            hub: HubSaved::default(),
+            hub_messages: Vec::new(),
+            read: HashSet::new(),
+            deleted: HashSet::new(),
+            // Earlier days start as read; today's events start unread.
+            read_before: now - now.rem_euclid(86400),
+            cleared_before: 0,
+            settings: Settings::default(),
+        }
+    }
+}
+
+pub fn data_dir() -> PathBuf {
+    let base = dirs::data_dir().unwrap_or_else(std::env::temp_dir);
+    base.join("SafeView")
+}
+
+pub fn album_dir() -> PathBuf {
+    data_dir().join("Album")
+}
+
+pub fn load_saved(now: i64) -> Saved {
+    let path = data_dir().join("state.json");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| Saved::fresh(now))
+}
+
+pub fn store_saved(s: &Saved) {
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(s) {
+        let tmp = dir.join("state.json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(tmp, dir.join("state.json"));
+        }
+    }
+}
+
+/// Build the message list: demo camera events from the last days up to `now`,
+/// plus alarm hub messages, without deleted or cleared ones. Newest first.
+pub fn build_messages(s: &Saved, now: i64) -> Vec<Msg> {
+    let mut out = Vec::new();
+    let today = now.div_euclid(86400);
+    let oldest = now - MESSAGE_DAYS * 86400;
+    for d in &s.devices {
+        if !d.is_demo() || !d.notify {
+            continue;
+        }
+        for day in (today - MESSAGE_DAYS)..=today {
+            let plan = day_plan(d.seed(), d.scene(), day);
+            for (i, e) in plan.events.iter().enumerate() {
+                let at = day * 86400 + e.start;
+                if at > now || at < oldest {
+                    continue;
+                }
+                let id = format!("{}-{}-{}", d.id, day, i);
+                out.push(Msg {
+                    read: false,
+                    text: format!("{} - {}", e.kind.label(), d.name),
+                    id,
+                    device_id: d.id,
+                    kind: e.kind,
+                    at,
+                });
+            }
+        }
+    }
+    for m in &s.hub_messages {
+        if m.at >= oldest {
+            out.push(Msg {
+                id: m.id.clone(),
+                device_id: m.device_id,
+                kind: m.kind,
+                at: m.at,
+                text: m.text.clone(),
+                read: false,
+            });
+        }
+    }
+    out.retain(|m| m.at >= s.cleared_before && !s.deleted.contains(&m.id));
+    for m in &mut out {
+        m.read = m.at < s.read_before || s.read.contains(&m.id);
+    }
+    out.sort_by(|a, b| b.at.cmp(&a.at).then(b.id.cmp(&a.id)));
+    out
+}

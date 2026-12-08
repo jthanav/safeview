@@ -1,0 +1,187 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "playback_speeds",
+      "group": "playback",
+      "value": "0.125, 0.25, 0.5, 1, 2, 4, 8",
+      "unit": "x",
+      "source": "0x102c5158c"
+    },
+    {
+      "name": "default_playback_speed",
+      "group": "playback",
+      "value": 1,
+      "unit": "x",
+      "source": "0x102c5158c"
+    },
+    {
+      "name": "live_window_layouts",
+      "group": "live_view",
+      "value": "1, 4, 9, 12, 16",
+      "unit": "windows",
+      "source": "0x10165f81c"
+    },
+    {
+      "name": "twelve_window_grid",
+      "group": "live_view",
+      "value": "3 x 4",
+      "unit": "rows x columns",
+      "source": "0x10165f81c"
+    },
+    {
+      "name": "max_live_windows",
+      "group": "live_view",
+      "value": 16,
+      "unit": "windows",
+      "source": "0x10165f81c"
+    },
+    {
+      "name": "message_days_kept",
+      "group": "messages",
+      "value": 7,
+      "unit": "days",
+      "source": "en.lproj/Localizable.strings"
+    },
+    {
+      "name": "entry_delay",
+      "group": "alarm_hub",
+      "value": 30,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "exit_delay",
+      "group": "alarm_hub",
+      "value": 30,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "delay_range_max",
+      "group": "alarm_hub",
+      "value": 120,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "arming_time",
+      "group": "alarm_hub",
+      "value": 1.5,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "max_playback_windows",
+      "group": "playback",
+      "value": 4,
+      "unit": "windows",
+      "estimated": true
+    },
+    {
+      "name": "recording_days_kept",
+      "group": "playback",
+      "value": 30,
+      "unit": "days",
+      "estimated": true
+    },
+    {
+      "name": "timeline_spans",
+      "group": "playback",
+      "value": "86400, 43200, 21600, 7200, 3600, 1800, 600",
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "default_timeline_span",
+      "group": "playback",
+      "value": 7200,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "skip_step",
+      "group": "playback",
+      "value": 30,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "live_frame_interval",
+      "group": "live_view",
+      "value": 0.1,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "netcam_refresh",
+      "group": "live_view",
+      "value": 1000,
+      "unit": "ms",
+      "estimated": true
+    },
+    {
+      "name": "hd_size",
+      "group": "live_view",
+      "value": "384 x 216",
+      "unit": "px",
+      "estimated": true
+    },
+    {
+      "name": "basic_size",
+      "group": "live_view",
+      "value": "192 x 108",
+      "unit": "px",
+      "estimated": true
+    },
+    {
+      "name": "max_zoom",
+      "group": "live_view",
+      "value": 8,
+      "unit": "x",
+      "estimated": true
+    },
+    {
+      "name": "record_fps",
+      "group": "recording",
+      "value": 5,
+      "unit": "fps",
+      "estimated": true
+    },
+    {
+      "name": "record_max",
+      "group": "recording",
+      "value": 60,
+      "unit": "s",
+      "estimated": true
+    },
+    {
+      "name": "verification_code_length",
+      "group": "devices",
+      "value": 6,
+      "unit": "letters",
+      "estimated": true
+    },
+    {
+      "name": "serial_length",
+      "group": "devices",
+      "value": 9,
+      "unit": "characters",
+      "estimated": true
+    },
+    {
+      "name": "demo_events_per_day",
+      "group": "demo",
+      "value": "24 to 40",
+      "unit": "events",
+      "estimated": true
+    },
+    {
+      "name": "night_hours",
+      "group": "demo",
+      "value": "after 20:00 and before 05:00",
+      "unit": "hour",
+      "estimated": true
+    }
+  ]
+}
