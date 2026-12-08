@@ -14,17 +14,29 @@ jobs:
         include:
           - os: windows-latest
             artifact: safeview-windows
-            exe: target/release/safeview.exe
           - os: macos-latest
             artifact: safeview-macos
-            exe: target/release/safeview
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Package (Windows, with ffmpeg for live video)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/safeview.exe dist/
+          Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ff.zip
+          Expand-Archive ff.zip -DestinationPath ff
+          Get-ChildItem ff -Recurse -Filter ffmpeg.exe | Select-Object -First 1 | Copy-Item -Destination dist/
+          Get-ChildItem dist
+      - name: Package (Mac)
+        if: runner.os == 'macOS'
+        run: mkdir dist && cp target/release/safeview dist/
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.exe }}
+          path: dist/

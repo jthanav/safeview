@@ -145,6 +145,8 @@ struct DevForm {
 
 struct NetCam {
     stop: Arc<AtomicBool>,
+    video: Arc<AtomicBool>,
+    hd: Arc<AtomicBool>,
     status: Option<Result<(), String>>,
     key: String,
 }
@@ -529,12 +531,14 @@ impl App {
                         old.stop.store(true, Ordering::Relaxed);
                     }
                     let stop = Arc::new(AtomicBool::new(false));
+                    let video = Arc::new(AtomicBool::new(false));
+                    let hd = Arc::new(AtomicBool::new(self.hd));
                     netcam::spawn(
-                        netcam::CamConfig { device_id: d.id, host: host.clone(), user: user.clone(), password: password.clone(), channel: *channel, path: path.clone() },
+                        netcam::CamConfig { video: video.clone(), hd: hd.clone(), device_id: d.id, host: host.clone(), user: user.clone(), password: password.clone(), channel: *channel, path: path.clone() },
                         self.net_tx.clone(),
                         stop.clone(),
                     );
-                    self.netcams.insert(d.id, NetCam { stop, status: None, key });
+                    self.netcams.insert(d.id, NetCam { stop, video, hd, status: None, key });
                 }
             }
         }
@@ -544,15 +548,33 @@ impl App {
                 n.stop.store(true, Ordering::Relaxed);
             }
         }
+        // Cameras on screen in Live View play video; the rest send a still picture each second.
+        let on_screen: HashSet<u32> = if self.tab == Tab::Live {
+            match self.full_win {
+                Some(w) => self.windows.get(w).copied().flatten().into_iter().collect(),
+                None => self.windows.iter().take(self.layout).flatten().copied().collect(),
+            }
+        } else {
+            HashSet::new()
+        };
+        for (id, n) in &self.netcams {
+            n.video.store(on_screen.contains(id), Ordering::Relaxed);
+            n.hd.store(self.hd, Ordering::Relaxed);
+        }
+        // Only the newest picture of each camera needs drawing.
+        let mut newest: HashMap<u32, ColorImage> = HashMap::new();
         while let Ok(f) = self.net_rx.try_recv() {
             let Some(n) = self.netcams.get_mut(&f.device_id) else { continue };
             match f.result {
                 Ok(img) => {
                     n.status = Some(Ok(()));
-                    self.set_live(ctx, f.device_id, Arc::new(img));
+                    newest.insert(f.device_id, img);
                 }
                 Err(e) => n.status = Some(Err(e)),
             }
+        }
+        for (id, img) in newest {
+            self.set_live(ctx, id, Arc::new(img));
         }
     }
 

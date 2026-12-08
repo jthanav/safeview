@@ -4,6 +4,7 @@ mod app;
 mod model;
 mod netcam;
 mod scene;
+mod video;
 
 use std::path::PathBuf;
 
