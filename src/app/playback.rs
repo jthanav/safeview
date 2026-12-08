@@ -11,8 +11,11 @@ fn filter_ok(f: u8, k: EventKind) -> bool {
 
 impl App {
     pub(super) fn update_playback(&mut self, ctx: &egui::Context, dt: f64) {
+        let sel_net = self.pb_cams[self.pb_sel].and_then(|id| self.device(id)).map_or(false, |d| matches!(d.kind, DeviceKind::NetCamera { .. }));
         if self.pb_playing {
-            self.pb_time += dt * SPEEDS[self.pb_speed].0;
+            // NVR recordings play at normal speed.
+            let rate = if sel_net { 1.0 } else { SPEEDS[self.pb_speed].0 };
+            self.pb_time += dt * rate;
             if self.pb_time >= self.now {
                 self.pb_time = self.now;
                 self.pb_playing = false;
@@ -38,6 +41,7 @@ impl App {
                 }
             }
         }
+        self.update_playback_net(ctx);
         if self.tab != Tab::Playback || self.now - self.pb_last_render < LIVE_FRAME_INTERVAL {
             return;
         }
@@ -50,6 +54,8 @@ impl App {
                 Some(d) if d.is_demo() && self.pb_time >= oldest && scene::has_recording(d.seed(), d.scene(), self.pb_time) => {
                     Some(Arc::new(self.render_cam(&d, self.pb_time, size)))
                 }
+                // Drawn by update_playback_net.
+                Some(d) if matches!(d.kind, DeviceKind::NetCamera { .. }) => continue,
                 _ => None,
             };
             match (&img, &mut self.pb_tex[w]) {
@@ -58,6 +64,60 @@ impl App {
                 (None, slot) => *slot = None,
             }
             self.pb_img[w] = img;
+        }
+    }
+
+    /// Keeps one NVR recording stream per window in step with the playback time.
+    fn update_playback_net(&mut self, ctx: &egui::Context) {
+        for w in 0..MAX_PLAYBACK_WINDOWS {
+            let dev = if self.tab == Tab::Playback && w < self.pb_layout { self.pb_cams[w].and_then(|id| self.device(id)).cloned() } else { None };
+            let Some(DeviceKind::NetCamera { host, user, password, channel, .. }) = dev.as_ref().map(|d| d.kind.clone()) else {
+                self.pb_net[w] = None;
+                continue;
+            };
+            let id = dev.as_ref().map(|d| d.id).unwrap_or(0);
+            let restart = match &self.pb_net[w] {
+                None => true,
+                Some(p) if p.dev != id || p.hd != self.hd => true,
+                Some(p) if self.pb_playing => p.single || (p.from + (self.now - p.began) - self.pb_time).abs() > 3.0,
+                Some(p) => !p.single || (p.from - self.pb_time).abs() > 0.5,
+            };
+            if restart {
+                if self.pb_time >= self.now - 2.0 {
+                    self.pb_net[w] = None;
+                    continue;
+                }
+                let url = crate::video::playback_url(&host, &user, &password, channel, self.pb_time as i64);
+                let single = !self.pb_playing;
+                self.pb_net[w] = Some(PbNet {
+                    dev: id,
+                    hd: self.hd,
+                    from: self.pb_time,
+                    began: self.now,
+                    single,
+                    bg: crate::video::Background::start(url, self.hd, if single { Some(1) } else { None }),
+                });
+            }
+            let Some(p) = &self.pb_net[w] else { continue };
+            let mut newest = None;
+            let mut err = None;
+            while let Ok(r) = p.bg.rx.try_recv() {
+                match r {
+                    Ok(img) => newest = Some(img),
+                    Err(e) => err = Some(e),
+                }
+            }
+            if let (Some(e), true) = (err, w == self.pb_sel) {
+                self.toast(format!("No recording here: {e}"), MUTED);
+            }
+            if let Some(img) = newest {
+                let img = Arc::new(img);
+                match &mut self.pb_tex[w] {
+                    Some(t) => t.set(img.clone(), TextureOptions::LINEAR),
+                    slot @ None => *slot = Some(ctx.load_texture(format!("pb{w}"), img.clone(), TextureOptions::LINEAR)),
+                }
+                self.pb_img[w] = Some(img);
+            }
         }
     }
 
@@ -115,7 +175,7 @@ impl App {
                             }
                         }
                         Some(_) => {
-                            ui.label(RichText::new("Network cameras don't offer recordings in this version.").color(MUTED));
+                            ui.label(RichText::new("Recordings come straight from the NVR. Pick a day and a time on the timeline, then press Play.").color(MUTED));
                         }
                         None => {
                             ui.label(RichText::new("Select a camera for playback.").color(MUTED));
@@ -153,7 +213,7 @@ impl App {
         let lead = first.weekday().num_days_from_monday() as i64;
         let today = (self.now / 86400.0).floor() as i64;
         let cur = (self.pb_time / 86400.0).floor() as i64;
-        let has_cam = self.pb_cams[self.pb_sel].and_then(|id| self.device(id)).map_or(false, |d| d.is_demo());
+        let has_cam = self.pb_cams[self.pb_sel].and_then(|id| self.device(id)).map_or(false, |d| d.is_camera());
         let cw = ((ui.available_width() - 12.0) / 7.0).floor();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
