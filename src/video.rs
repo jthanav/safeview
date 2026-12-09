@@ -271,3 +271,29 @@ mod playback_tests {
         );
     }
 }
+
+/// Command line: save a recording from the NVR as an MP4 file (no re-encoding).
+/// `safeview clip --host 192.168.1.100 --user cctvapi --pass ... --ch 1 --from "2026-12-09 10:30:00" --secs 120 -o clip.mp4`
+pub fn clip_cli(args: &[String]) -> Result<String, String> {
+    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let host = get("--host").unwrap_or_else(|| "192.168.1.100".into());
+    let user = get("--user").unwrap_or_else(|| "cctvapi".into());
+    let pass = get("--pass").or_else(|| std::env::var("SAFEVIEW_PASS").ok()).ok_or("Please give --pass (or set SAFEVIEW_PASS).")?;
+    let ch: u32 = get("--ch").unwrap_or_else(|| "1".into()).parse().map_err(|_| "--ch must be a number")?;
+    let from = get("--from").ok_or("Please give --from \"YYYY-MM-DD HH:MM:SS\" (shop time).")?;
+    let secs: u32 = get("--secs").unwrap_or_else(|| "60".into()).parse().map_err(|_| "--secs must be a number")?;
+    let start = chrono::NaiveDateTime::parse_from_str(&from, "%Y-%m-%d %H:%M:%S").map_err(|_| "--from must look like 2026-12-09 10:30:00")?;
+    let out = get("-o").unwrap_or_else(|| format!("clip_ch{ch}_{}.mp4", start.format("%Y%m%d_%H%M%S")));
+    let ff = ffmpeg_path().ok_or("ffmpeg was not found (put ffmpeg next to safeview or on PATH).")?;
+    let url = playback_url(&host, &user, &pass, ch, start.and_utc().timestamp());
+    let mut c = Command::new(ff);
+    c.args(["-hide_banner", "-loglevel", "error", "-y", "-rtsp_transport", "tcp", "-timeout", "10000000", "-i"])
+        .arg(&url)
+        .args(["-t", &secs.to_string(), "-an", "-c:v", "copy", "-movflags", "+faststart"])
+        .arg(&out);
+    let st = c.status().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+    if !st.success() {
+        return Err("ffmpeg could not save the clip (check address, password and that a recording exists).".into());
+    }
+    Ok(out)
+}

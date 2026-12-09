@@ -11,6 +11,26 @@ use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|a| a == "clip").unwrap_or(false) {
+        #[cfg(windows)]
+        unsafe {
+            // Release builds have no console; attach to the one we were started from.
+            extern "system" {
+                fn AttachConsole(pid: u32) -> i32;
+            }
+            AttachConsole(u32::MAX);
+        }
+        match video::clip_cli(&args[2..]) {
+            Ok(path) => {
+                println!("Saved {path}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     let screenshot: Option<PathBuf> = args
         .iter()
         .position(|a| a == "--screenshot")
