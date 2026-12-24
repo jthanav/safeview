@@ -93,11 +93,26 @@ impl App {
                         ui.label("seconds before the bill");
                     });
                     ui.end_row();
+                    ui.label("Load clip starts");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut cc.load_before_secs).range(0..=3600));
+                        ui.label("seconds before the goods were marked as loaded");
+                    });
+                    ui.end_row();
+                    ui.label("Check discounts");
+                    ui.horizontal(|ui| {
+                        ui.label("from");
+                        ui.add(egui::DragValue::new(&mut cc.discount_pct).range(0.0..=100.0).suffix(" %"));
+                        ui.label("of the bill, or from");
+                        ui.add(egui::DragValue::new(&mut cc.discount_baht).range(0.0..=1_000_000.0).speed(10.0).suffix(" baht"));
+                    });
+                    ui.end_row();
                 });
                 ui.label(RichText::new("Bills come from CC.OS; the key is set by the CC.OS administrator.").size(12.0).color(MUTED));
             });
             if cc != self.saved.ccos {
-                let reload = cc.url != self.saved.ccos.url || cc.token != self.saved.ccos.token || cc.branch != self.saved.ccos.branch;
+                let reload = cc.url != self.saved.ccos.url || cc.token != self.saved.ccos.token || cc.branch != self.saved.ccos.branch
+                    || cc.discount_pct != self.saved.ccos.discount_pct || cc.discount_baht != self.saved.ccos.discount_baht;
                 self.saved.ccos = cc;
                 self.dirty = true;
                 if reload {

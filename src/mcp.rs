@@ -34,7 +34,7 @@ struct Tool {
 fn tools() -> Vec<Tool> {
     let text = |d: &str| json!({ "type": "string", "description": d });
     let object = |props: Value, required: Value| json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false });
-    let bill = "CC.OS bill number, instead of camera and time: uses the cashier camera from a little before the bill";
+    let bill = "CC.OS bill number, instead of camera and time: uses the cashier camera from a little before the bill. A load bill number (LD) uses the yard camera of its warehouse, from some minutes before it was loaded, and needs no date";
     let clip_secs = format!("Length in seconds, 1 to {MAX_CLIP_SECS}. Default 60, or until a minute after the bill");
     let t = |name, title, about, read_only, schema| Tool { name, title, about, read_only, schema };
     vec![
@@ -50,6 +50,20 @@ fn tools() -> Vec<Tool> {
         ),
         t("vigil_clip_status", "Check clips", "Clips asked for since Claude started Vigil: saving, saved or failed.", true, object(json!({}), json!([]))),
         t("vigil_list_bills", "List bills", "Sales bills of one day from CC.OS.", true, object(json!({ "date": text(DAY), "search": text("Bill number or customer") }), json!([]))),
+        t(
+            "vigil_list_checks",
+            "List bills to check",
+            "Bills of one day that are worth a look at the cashier camera: cancelled, returned, or with a large discount. A listing is a reason to look, not a sign that anyone did wrong. Use look_from and camera to see the recording.",
+            true,
+            object(json!({ "date": text(DAY) }), json!([])),
+        ),
+        t(
+            "vigil_list_loads",
+            "List load bills",
+            "Load bills (LD) from CC.OS: which goods were loaded, when, by whom, at which warehouse and which camera films it. A whole bill or load bill number finds it on any day; otherwise one day is listed.",
+            true,
+            object(json!({ "date": text(DAY), "search": text("Bill number, load bill number or customer") }), json!([])),
+        ),
         t(
             "vigil_show_live",
             "Show live cameras",
@@ -174,6 +188,8 @@ impl Server {
                 Ok(json!({ "clips": list }))
             }
             "vigil_list_bills" => c::bill_list(args),
+            "vigil_list_checks" => c::check_list(args),
+            "vigil_list_loads" => c::load_list(args),
             "vigil_show_live" => c::show(args),
             "vigil_play_recording" => c::play(args),
             "vigil_player" => c::player(args),

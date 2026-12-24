@@ -12,12 +12,14 @@ struct Cmd {
     about: &'static str,
 }
 
-const CMDS: [Cmd; 12] = [
+const CMDS: [Cmd; 14] = [
     Cmd { name: "status", words: &[], flags: &[], usage: "status", about: "Is the app open, does the recorder answer, which cameras are offline" },
     Cmd { name: "cameras", words: &[], flags: &[], usage: "cameras", about: "List the cameras" },
     Cmd { name: "snapshot", words: &["camera…"], flags: &["at", "out"], usage: "snapshot <camera> [--at TIME] [--out FILE]", about: "Save a picture from now, or from the recording at TIME" },
     Cmd { name: "clip", words: &["camera…"], flags: &["from", "secs", "bill", "date", "out"], usage: "clip <camera> --from TIME [--secs 60] [--out FILE]\n  vigil clip --bill NO [--date DAY] [--secs N] [--out FILE]", about: "Save a recording as MP4, by time or by CC.OS bill" },
     Cmd { name: "bills", words: &["search…"], flags: &["date"], usage: "bills [SEARCH] [--date DAY]", about: "List bills from CC.OS" },
+    Cmd { name: "checks", words: &[], flags: &["date"], usage: "checks [--date DAY]", about: "List cancelled bills, returns and large discounts" },
+    Cmd { name: "loads", words: &["search…"], flags: &["date"], usage: "loads [SEARCH] [--date DAY]\n  vigil loads <bill or load bill number>    (any day)", about: "List load bills and what was loaded" },
     Cmd { name: "show", words: &["cameras…"], flags: &["quality"], usage: "show <camera>, <camera> … | all [--quality hd|basic]", about: "Show cameras in the app's Live View" },
     Cmd { name: "play", words: &["camera…"], flags: &["at", "bill", "date"], usage: "play <camera> --at TIME\n  vigil play --bill NO [--date DAY]", about: "Play a recording in the app" },
     Cmd { name: "player", words: &["action", "to…"], flags: &[], usage: "player pause | resume | seek TIME | forward 30s | back 5m | speed 2", about: "Control what is playing in the app" },
@@ -94,6 +96,8 @@ fn run(cmd: &Cmd, args: Value, quiet: bool) -> Answer {
             Ok(clip.about)
         }
         "bills" => c::bill_list(&args),
+        "checks" => c::check_list(&args),
+        "loads" => c::load_list(&args),
         "show" => c::show(&args),
         "play" => c::play(&args),
         "player" => c::player(&args),
@@ -168,6 +172,30 @@ fn plain(cmd: &str, v: &Value) -> String {
                 t += &format!("{time}  {:<18} {:>12.2}  {}{gone}\n", s(&b["no"]), b["total"].as_f64().unwrap_or(0.0), s(&b["customer"]));
             }
             t + &format!("{} bills on {}, {:.2} baht", v["count"], s(&v["date"]), v["total"].as_f64().unwrap_or(0.0))
+        }
+        "checks" => {
+            let mut t = String::new();
+            for b in rows("checks") {
+                let time = s(&b["time"]).split(' ').last().unwrap_or("-").to_string();
+                let percent = b["percent"].as_f64().map(|p| format!(" ({p}%)")).unwrap_or_default();
+                let waiting = if b["waiting_for_approval"] == true { ", not approved yet" } else { "" };
+                t += &format!("{time}  {:<13} {:>12.2}  {}{percent}{waiting}  by {}\n", s(&b["no"]), b["amount"].as_f64().unwrap_or(0.0), s(&b["what"]), s(&b["by"]));
+                if let Some(sale) = b["sale_no"].as_str().filter(|n| Some(*n) != b["no"].as_str()) {
+                    t += &format!("          of {sale}, sold {}\n", s(&b["sale_time"]));
+                }
+            }
+            t + &format!("{} to check on {}", v["count"], s(&v["date"]))
+        }
+        "loads" => {
+            let mut t = String::new();
+            for l in rows("loads") {
+                let state = l["loaded"].as_str().map_or("not fully loaded".to_string(), |d| format!("loaded {d} by {}", s(&l["loaded_by"])));
+                t += &format!("{:<13} for {:<13} {}, {state}  {}\n", s(&l["no"]), s(&l["bill_no"]), s(&l["warehouse"]), s(&l["customer"]));
+                for i in l["items"].as_array().into_iter().flatten() {
+                    t += &format!("    {} of {} {}  {}\n", i["loaded"].as_f64().unwrap_or(0.0), i["qty"].as_f64().unwrap_or(0.0), s(&i["unit"]), s(&i["name"]));
+                }
+            }
+            t + &format!("{} load bills", v["count"])
         }
         "snapshot" => format!("Saved {}", s(&v["saved"])),
         "clip" => format!("Saved {}", s(&v["file"])),

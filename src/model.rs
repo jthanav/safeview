@@ -1,6 +1,6 @@
 //! Devices, the alarm hub, event schedules and saved state.
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 /// Playback speeds offered by the speed picker (see MECHANICS.md).
@@ -401,11 +401,18 @@ pub struct CcosSettings {
     pub cashier_cam: Option<u32>,
     /// Start the clip this many seconds before the bill was closed.
     pub before_secs: i64,
+    /// A discount is worth checking from this percentage of the bill, or from this many baht. 0 = every discount.
+    pub discount_pct: f64,
+    pub discount_baht: f64,
+    /// Yard camera of each CC.OS warehouse, by warehouse id.
+    pub load_cams: BTreeMap<i64, u32>,
+    /// Start the clip this many seconds before the goods were marked as loaded.
+    pub load_before_secs: i64,
 }
 
 impl Default for CcosSettings {
     fn default() -> Self {
-        CcosSettings { url: "https://cherdchai-os.vercel.app".into(), token: String::new(), branch: "1".into(), cashier_cam: None, before_secs: 60 }
+        CcosSettings { url: "https://cherdchai-os.vercel.app".into(), token: String::new(), branch: "1".into(), cashier_cam: None, before_secs: 60, discount_pct: 5.0, discount_baht: 1000.0, load_cams: BTreeMap::new(), load_before_secs: 600 }
     }
 }
 
