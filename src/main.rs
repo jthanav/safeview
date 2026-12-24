@@ -1,12 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod app;
-mod model;
-mod netcam;
-mod scene;
-mod video;
-mod bills;
-
+use safeview::{app, video};
 use std::path::PathBuf;
 
 fn main() -> eframe::Result<()> {
