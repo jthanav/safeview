@@ -227,7 +227,7 @@ impl Background {
         let s2 = stop.clone();
         std::thread::spawn(move || {
             let Some(ff) = ffmpeg_path() else {
-                let _ = tx.send(Err("ffmpeg was not found next to SafeView.".into()));
+                let _ = tx.send(Err("ffmpeg was not found next to the app.".into()));
                 return;
             };
             let mut left = frames;

@@ -320,7 +320,7 @@ impl App {
             let dev = self.pb_cams[k].and_then(|id| self.device(id)).cloned();
             let msg = match &dev {
                 None => "+  Select a camera on the right.",
-                Some(d) if !d.is_demo() => "Network cameras don't offer recordings in this version.",
+                Some(d) if !d.is_demo() => "No recording at this time.",
                 Some(_) if self.pb_time < oldest => "No videos on the specified day.",
                 _ => "No record file.",
             };

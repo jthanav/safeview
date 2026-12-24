@@ -1,4 +1,4 @@
-//! The window: Home, Live View, Playback, Messages and Me.
+//! The window: Live, Playback, Bills, Messages, Cameras (`Tab::Home`) and Settings (`Tab::Me`).
 use crate::model::*;
 use crate::netcam;
 use crate::scene;
@@ -9,29 +9,19 @@ use egui::{
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 
 mod bills_tab;
 mod dialogs;
 mod home;
+mod icons;
 mod live;
+mod look;
 mod me;
 mod messages;
 mod playback;
-
-const ACCENT: Color32 = Color32::from_rgb(0xE0, 0x1F, 0x2D);
-const BG: Color32 = Color32::from_rgb(0xF2, 0xF3, 0xF7);
-const CARD: Color32 = Color32::WHITE;
-const TEXT: Color32 = Color32::from_rgb(0x22, 0x22, 0x22);
-const MUTED: Color32 = Color32::from_rgb(0x8A, 0x8F, 0x99);
-const GREEN: Color32 = Color32::from_rgb(0x1E, 0xA8, 0x3C);
-const BLUE: Color32 = Color32::from_rgb(0x21, 0x96, 0xF3);
-const ORANGE: Color32 = Color32::from_rgb(0xFF, 0x95, 0x2C);
-const PURPLE: Color32 = Color32::from_rgb(0x8E, 0x5C, 0xD9);
-const VIDEO_BG: Color32 = Color32::from_rgb(0x16, 0x18, 0x1D);
-const LINE: Color32 = Color32::from_rgb(0xE3, 0xE5, 0xEA);
-const PINK: Color32 = Color32::from_rgb(0xFD, 0xEB, 0xEC);
+use look::{primary, ACCENT, ACCENT_INK, BAD, BG, BLUE, CARD, GREEN, LINE, MUTED, ON_ACCENT, ORANGE, PINK, PURPLE, TEXT, VIDEO_BG};
 
 /// Live pictures are redrawn this often (seconds).
 const LIVE_FRAME_INTERVAL: f64 = 0.1;
@@ -43,6 +33,7 @@ const ARMING_SECS: f64 = 1.5;
 const TIMELINE_SPANS: [f64; 7] = [86400.0, 43200.0, 21600.0, 7200.0, 3600.0, 1800.0, 600.0];
 const DEFAULT_SPAN: usize = 3;
 const SKIP_SECS: f64 = 30.0;
+const VIDEO_STARTS_PER_SEC: usize = 4;
 
 pub fn now_lsec() -> f64 {
     chrono::Local::now().naive_local().and_utc().timestamp_millis() as f64 / 1000.0
@@ -54,26 +45,11 @@ fn fmt_time(lsec: i64, f: &str) -> String {
         .unwrap_or_default()
 }
 
-/// egui's own fonts have no Thai letters (customer names show as boxes);
-/// add the first Thai font found on this computer as a fallback.
-fn add_thai_font(ctx: &egui::Context) {
-    const CANDIDATES: [&str; 8] = [
-        "C:\\Windows\\Fonts\\LeelawUI.ttf",
-        "C:\\Windows\\Fonts\\leelawad.ttf",
-        "C:\\Windows\\Fonts\\tahoma.ttf",
-        "/System/Library/Fonts/Supplemental/Ayuthaya.ttf",
-        "/System/Library/Fonts/Thonburi.ttc",
-        "/Library/Fonts/Thonburi.ttc",
-        "/usr/share/fonts/truetype/tlwg/Garuda.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
-    ];
-    let Some(bytes) = CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) else { return };
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("thai".into(), Arc::new(egui::FontData::from_owned(bytes)));
-    for fam in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts.families.entry(fam).or_default().push("thai".into());
-    }
-    ctx.set_fonts(fonts);
+pub const LOGO: &[u8] = include_bytes!("../assets/vigil-icon.png");
+
+fn logo_picture() -> ColorImage {
+    let img = image::load_from_memory(LOGO).expect("the built-in logo is a PNG").to_rgba8();
+    ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
 }
 
 fn full_uv() -> Rect {
@@ -85,7 +61,7 @@ fn kind_color(k: EventKind) -> Color32 {
         EventKind::Human => ORANGE,
         EventKind::Vehicle => BLUE,
         EventKind::Motion => PURPLE,
-        EventKind::ZoneAlarm => ACCENT,
+        EventKind::ZoneAlarm => BAD,
         EventKind::Armed => GREEN,
         EventKind::Disarmed | EventKind::Silenced => MUTED,
     }
@@ -96,10 +72,6 @@ fn to_rgba(img: &ColorImage) -> Option<image::RgbaImage> {
     image::RgbaImage::from_raw(img.size[0] as u32, img.size[1] as u32, bytes)
 }
 
-fn primary(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_string()).color(Color32::WHITE)).fill(ACCENT)
-}
-
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
     Home,
@@ -108,6 +80,36 @@ enum Tab {
     Bills,
     Messages,
     Me,
+}
+
+/// The menu, in the order of its number keys. Settings sits at the bottom.
+const MENU: [(Tab, &[&[(f32, f32)]], &str); 5] = [
+    (Tab::Live, icons::WALL, "Live"),
+    (Tab::Playback, icons::BACK, "Playback"),
+    (Tab::Bills, icons::BILL, "Bills"),
+    (Tab::Messages, icons::BELL, "Messages"),
+    (Tab::Home, icons::CAM, "Cameras"),
+];
+
+fn nav_item(ui: &mut Ui, lines: &[&[(f32, f32)]], label: &str, hint: &str, selected: bool, badge: usize) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 64.0), Sense::click());
+    let p = ui.painter();
+    if selected {
+        p.rect_filled(rect, 14.0, PINK);
+    } else if resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, 14.0, look::SOFT);
+    }
+    let color = if selected { ACCENT_INK } else { MUTED };
+    look::icon(p, lines, rect.center_top() + vec2(0.0, 23.0), 23.0, color);
+    p.text(rect.center_top() + vec2(0.0, 47.0), Align2::CENTER_CENTER, label, look::bold(13.0), color);
+    if badge > 0 {
+        let txt = if badge > 99 { "99+".to_string() } else { badge.to_string() };
+        let c = rect.center_top() + vec2(17.0, 12.0);
+        p.rect_filled(Rect::from_center_size(c, vec2(11.0 + txt.len() as f32 * 6.0, 17.0)), 8.5, ACCENT);
+        p.text(c, Align2::CENTER_CENTER, txt, look::bold(11.0), ON_ACCENT);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, label));
+    resp.on_hover_text(hint).clicked()
 }
 
 struct Toast {
@@ -162,6 +164,7 @@ struct DevForm {
     name: String,
     notify: bool,
     favorite: bool,
+    zone: String,
     net: Option<(String, String, String, String, String)>,
     confirm_delete: bool,
     error: String,
@@ -181,6 +184,9 @@ struct NetCam {
     stop: Arc<AtomicBool>,
     video: Arc<AtomicBool>,
     hd: Arc<AtomicBool>,
+    still_ms: Arc<AtomicU64>,
+    /// The last picture came from the video stream, not a still.
+    moving: bool,
     status: Option<Result<(), String>>,
     key: String,
 }
@@ -201,15 +207,24 @@ pub struct App {
     net_rx: mpsc::Receiver<netcam::NetFrame>,
     home_favorites: bool,
     // live view
+    wall: live::Wall,
+    /// Pictures per page.
     layout: usize,
+    /// Cameras on screen now: this page of the wall, or only the one shown large.
     windows: Vec<Option<u32>>,
-    sel_win: usize,
-    full_win: Option<usize>,
-    zoom: Vec<(f32, Vec2)>,
+    /// The camera shown large, if any.
+    viewer: Option<u32>,
+    /// Digital zoom of the camera shown large.
+    zoom: (f32, Vec2),
+    /// Full-quality stream for the camera shown large. The wall always uses the small one.
     hd: bool,
+    video_starts: Vec<f64>,
+    /// Cameras whose card was drawn in the last frame.
+    cards_seen: HashSet<u32>,
+    logo: TextureHandle,
+    shade: TextureHandle,
     pan: HashMap<u32, (f32, f32)>,
     recording: Option<Recording>,
-    show_ptz: bool,
     // playback
     pb_cams: Vec<Option<u32>>,
     pb_layout: usize,
@@ -259,31 +274,21 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot: Option<PathBuf>) -> Self {
-        add_thai_font(&cc.egui_ctx);
-        let mut visuals = egui::Visuals::light();
-        visuals.panel_fill = BG;
-        visuals.window_fill = CARD;
-        visuals.selection.bg_fill = ACCENT;
-        visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
-        visuals.hyperlink_color = ACCENT;
-        visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-        visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-        visuals.widgets.active.corner_radius = CornerRadius::same(6);
-        visuals.window_corner_radius = CornerRadius::same(12);
-        cc.egui_ctx.set_visuals(visuals);
-        cc.egui_ctx.style_mut(|s| {
-            s.spacing.item_spacing = vec2(8.0, 8.0);
-            s.spacing.button_padding = vec2(10.0, 5.0);
-        });
-
+        look::add_fonts(&cc.egui_ctx);
+        look::set_style(&cc.egui_ctx);
         let now = now_lsec();
         let saved = if screenshot.is_some() { Saved::fresh(now as i64) } else { load_saved(now as i64) };
         let (net_tx, net_rx) = mpsc::channel();
         let (job_tx, job_rx) = mpsc::channel();
         let hd = saved.settings.default_hd;
+        let layout = Some(saved.settings.wall_per_page).filter(|n| LAYOUTS.contains(n)).unwrap_or(DEFAULT_LAYOUT);
+        let logo = cc.egui_ctx.load_texture("logo", logo_picture(), TextureOptions::LINEAR);
+        // Dark at the bottom, behind the camera names.
+        let shade = ColorImage { size: [1, 16], pixels: (0..16).map(|i| Color32::from_black_alpha(i * 13)).collect() };
+        let shade = cc.egui_ctx.load_texture("shade", shade, TextureOptions::LINEAR);
         let mut app = App {
             saved,
-            tab: Tab::Home,
+            tab: Tab::Live,
             screenshot,
             frames: 0,
             shot_requested: false,
@@ -296,15 +301,18 @@ impl App {
             net_tx,
             net_rx,
             home_favorites: false,
-            layout: 4,
+            wall: Default::default(),
+            layout,
             windows: vec![None; MAX_LIVE_WINDOWS],
-            sel_win: 0,
-            full_win: None,
-            zoom: vec![(1.0, vec2(0.5, 0.5)); MAX_LIVE_WINDOWS],
+            viewer: None,
+            zoom: live::NO_ZOOM,
             hd,
+            video_starts: Vec::new(),
+            cards_seen: HashSet::new(),
+            logo,
+            shade,
             pan: HashMap::new(),
             recording: None,
-            show_ptz: false,
             pb_cams: vec![None; MAX_PLAYBACK_WINDOWS],
             pb_layout: 1,
             pb_sel: 0,
@@ -353,9 +361,9 @@ impl App {
             app.pb_cams[0] = Some(*first);
         }
         app.rebuild_messages(true);
-        // For checking other screens: SAFEVIEW_TAB=live|playback|messages|me
+        // For checking other screens: SAFEVIEW_TAB=home|playback|bills|messages|me
         app.tab = match std::env::var("SAFEVIEW_TAB").as_deref() {
-            Ok("live") => Tab::Live,
+            Ok("home") => Tab::Home,
             Ok("playback") => Tab::Playback,
             Ok("bills") => Tab::Bills,
             Ok("messages") => {
@@ -363,7 +371,7 @@ impl App {
                 Tab::Messages
             }
             Ok("me") => Tab::Me,
-            _ => Tab::Home,
+            _ => Tab::Live,
         };
         app
     }
@@ -389,17 +397,18 @@ impl App {
         }
     }
 
-    /// Put these cameras in live view, choosing the window division that fits them.
+    /// Show these cameras in Live: one opens large, several fill the wall.
     fn show_in_live(&mut self, ids: &[u32]) {
-        let ids: Vec<u32> = ids.iter().copied().take(MAX_LIVE_WINDOWS).collect();
-        self.layout = layout_for(ids.len(), MAX_LIVE_WINDOWS);
-        self.windows = vec![None; MAX_LIVE_WINDOWS];
-        for (i, id) in ids.iter().enumerate() {
-            self.windows[i] = Some(*id);
+        self.wall.only = None;
+        self.wall.zone.clear();
+        self.wall.page = 0;
+        self.close_viewer();
+        match ids {
+            [one] => self.open_viewer(*one),
+            _ if ids.len() < self.camera_ids().len() => self.wall.only = Some(ids.to_vec()),
+            _ => {}
         }
-        self.zoom = vec![(1.0, vec2(0.5, 0.5)); MAX_LIVE_WINDOWS];
-        self.sel_win = 0;
-        self.full_win = None;
+        self.arrange_wall();
     }
 
     fn open_playback(&mut self, id: u32, at: f64) {
@@ -459,7 +468,7 @@ impl App {
                 self.toast("Captured. Saved to Pictures and Videos.", GREEN);
                 self.album_loaded = false;
             }
-            _ => self.toast("Capturing failed.", ACCENT),
+            _ => self.toast("Capturing failed.", BAD),
         }
     }
 
@@ -511,7 +520,7 @@ impl App {
         self.alarm_zone = Some(i);
         let name = self.saved.hub.zones.get(i).map(|z| z.name.clone()).unwrap_or_default();
         let text = format!("Zone {} alarm: {}", i + 1, name);
-        self.toast(text.clone(), ACCENT);
+        self.toast(text.clone(), BAD);
         self.push_hub_msg(EventKind::ZoneAlarm, text);
     }
 
@@ -573,13 +582,14 @@ impl App {
                     }
                     let stop = Arc::new(AtomicBool::new(false));
                     let video = Arc::new(AtomicBool::new(false));
-                    let hd = Arc::new(AtomicBool::new(self.hd));
+                    let hd = Arc::new(AtomicBool::new(false));
+                    let still_ms = Arc::new(AtomicU64::new(netcam::REFRESH_MS));
                     netcam::spawn(
-                        netcam::CamConfig { video: video.clone(), hd: hd.clone(), device_id: d.id, host: host.clone(), user: user.clone(), password: password.clone(), channel: *channel, path: path.clone() },
+                        netcam::CamConfig { video: video.clone(), hd: hd.clone(), still_ms: still_ms.clone(), device_id: d.id, host: host.clone(), user: user.clone(), password: password.clone(), channel: *channel, path: path.clone() },
                         self.net_tx.clone(),
                         stop.clone(),
                     );
-                    self.netcams.insert(d.id, NetCam { stop, video, hd, status: None, key });
+                    self.netcams.insert(d.id, NetCam { stop, video, hd, still_ms, moving: false, status: None, key });
                 }
             }
         }
@@ -589,18 +599,28 @@ impl App {
                 n.stop.store(true, Ordering::Relaxed);
             }
         }
-        // Cameras on screen in Live View play video; the rest send a still picture each second.
-        let on_screen: HashSet<u32> = if self.tab == Tab::Live {
-            match self.full_win {
-                Some(w) => self.windows.get(w).copied().flatten().into_iter().collect(),
-                None => self.windows.iter().take(self.layout).flatten().copied().collect(),
-            }
-        } else {
-            HashSet::new()
-        };
+        // Cameras on screen in Live play video; the rest send a still picture now and then.
+        // The grid always uses the small stream, only the camera shown large may use the full one.
+        let on_screen: Vec<u32> = if self.tab == Tab::Live { self.windows.iter().flatten().copied().collect() } else { Vec::new() };
+        let now = self.now;
+        self.video_starts.retain(|t| (0.0..1.0).contains(&(now - t)));
         for (id, n) in &self.netcams {
-            n.video.store(on_screen.contains(id), Ordering::Relaxed);
-            n.hd.store(self.hd, Ordering::Relaxed);
+            if !on_screen.contains(id) {
+                n.video.store(false, Ordering::Relaxed);
+            }
+            let hd = self.hd && self.viewer == Some(*id);
+            n.hd.store(hd, Ordering::Relaxed);
+            let still = if on_screen.contains(id) || self.cards_seen.contains(id) { netcam::REFRESH_MS } else { netcam::BACKGROUND_MS };
+            n.still_ms.store(still, Ordering::Relaxed);
+        }
+        self.cards_seen.clear();
+        // Start a few videos at a time, so the recorder and this computer aren't hit by twenty at once.
+        for id in &on_screen {
+            let Some(n) = self.netcams.get(id) else { continue };
+            if !n.video.load(Ordering::Relaxed) && self.video_starts.len() < VIDEO_STARTS_PER_SEC {
+                n.video.store(true, Ordering::Relaxed);
+                self.video_starts.push(now);
+            }
         }
         // Only the newest picture of each camera needs drawing.
         let mut newest: HashMap<u32, ColorImage> = HashMap::new();
@@ -609,6 +629,7 @@ impl App {
             match f.result {
                 Ok(img) => {
                     n.status = Some(Ok(()));
+                    n.moving = f.video;
                     newest.insert(f.device_id, img);
                 }
                 Err(e) => n.status = Some(Err(e)),
@@ -624,14 +645,15 @@ impl App {
         self.now = now_lsec();
         let dt = (self.now - prev).clamp(0.0, 0.5);
 
+        self.arrange_wall();
         self.update_netcams(ctx);
 
         // Demo cameras: draw a new picture every interval.
         if self.now - self.last_render >= LIVE_FRAME_INTERVAL {
             self.last_render = self.now;
-            let size = if self.hd { HD_SIZE } else { BASIC_SIZE };
             let demos: Vec<Device> = self.saved.devices.iter().filter(|d| d.is_demo()).cloned().collect();
             for d in demos {
+                let size = if self.hd && self.viewer == Some(d.id) { HD_SIZE } else { BASIC_SIZE };
                 let img = Arc::new(self.render_cam(&d, self.now, size));
                 self.set_live(ctx, d.id, img);
             }
@@ -660,7 +682,7 @@ impl App {
         }
         while let Ok(t) = self.job_rx.try_recv() {
             let ok = !t.starts_with("Failed");
-            self.toast(t, if ok { GREEN } else { ACCENT });
+            self.toast(t, if ok { GREEN } else { BAD });
             self.album_loaded = false;
         }
         self.toasts.retain(|t| t.until > self.now);
@@ -712,7 +734,7 @@ impl App {
     fn stop_recording(&mut self) {
         let Some(rec) = self.recording.take() else { return };
         if rec.frames.len() < 2 {
-            self.toast("Too short recorded video.", ACCENT);
+            self.toast("Too short recorded video.", BAD);
             return;
         }
         let dir = album_dir();
@@ -745,77 +767,48 @@ impl App {
     // ------------------------------------------------------------ frame parts
 
     fn ui_nav(&mut self, ctx: &egui::Context) {
+        let logo = self.logo.clone();
         egui::SidePanel::left("nav")
-            .exact_width(210.0)
+            .exact_width(88.0)
             .resizable(false)
-            .frame(Frame::default().fill(CARD).inner_margin(14.0).stroke(Stroke::new(1.0_f32, LINE)))
+            .show_separator_line(false)
+            .frame(Frame::default().fill(CARD).inner_margin(egui::Margin::symmetric(8, 14)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(r, 9.0, ACCENT);
-                    p.circle_stroke(r.center(), 9.0, Stroke::new(2.5_f32, Color32::WHITE));
-                    p.circle_filled(r.center(), 3.5, Color32::WHITE);
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("SafeView").size(18.0).strong().color(TEXT));
-                        ui.label(RichText::new(&self.saved.settings.profile_name).size(12.0).color(MUTED));
-                    });
-                });
-                ui.add_space(18.0);
+                let edge = ui.max_rect().expand2(vec2(8.0, 14.0));
+                ui.painter().with_clip_rect(edge).vline(edge.right() - 0.5, edge.y_range(), Stroke::new(1.0_f32, LINE));
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let (r, _) = ui.allocate_exact_size(vec2(72.0, 78.0), Sense::hover());
+                ui.painter().image(logo.id(), Rect::from_center_size(r.center_top() + vec2(0.0, 24.0), vec2(48.0, 48.0)), full_uv(), Color32::WHITE);
+                ui.painter().text(r.center_top() + vec2(0.0, 63.0), Align2::CENTER_CENTER, "Vigil", look::bold(17.0), TEXT);
+                ui.add_space(14.0);
                 let unread = self.unread_count();
-                let items = [
-                    (Tab::Home, "🏠", "Home"),
-                    (Tab::Live, "📹", "Live View"),
-                    (Tab::Playback, "⏪", "Playback"),
-                    (Tab::Bills, "🧾", "Bills"),
-                    (Tab::Messages, "🔔", "Messages"),
-                    (Tab::Me, "👤", "Me"),
-                ];
-                for (tab, icon, label) in items {
-                    let selected = self.tab == tab;
-                    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
-                    let p = ui.painter();
-                    if selected {
-                        p.rect_filled(rect, 8.0, PINK);
-                    } else if resp.hovered() {
-                        p.rect_filled(rect, 8.0, Color32::from_gray(245));
-                    }
-                    let col = if selected { ACCENT } else { TEXT };
-                    p.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(17.0), col);
-                    p.text(rect.left_center() + vec2(42.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(15.0), col);
-                    if tab == Tab::Messages && unread > 0 {
-                        let txt = if unread > 99 { "99+".to_string() } else { unread.to_string() };
-                        let c = rect.right_center() - vec2(22.0, 0.0);
-                        p.rect_filled(Rect::from_center_size(c, vec2(14.0 + txt.len() as f32 * 6.0, 18.0)), 9.0, ACCENT);
-                        p.text(c, Align2::CENTER_CENTER, txt, FontId::proportional(11.0), Color32::WHITE);
-                    }
-                    if resp.clicked() {
-                        self.tab = tab;
+                for (i, (tab, lines, label)) in MENU.iter().enumerate() {
+                    let badge = if *tab == Tab::Messages { unread } else { 0 };
+                    if nav_item(ui, lines, label, &format!("{label} (press {})", i + 1), self.tab == *tab, badge) {
+                        self.tab = *tab;
                     }
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    if self.hub_id().is_some() {
-                        let (c, t) = match (self.alarm_zone.is_some(), self.saved.hub.mode) {
-                            (true, _) => (ACCENT, "Alarm!"),
-                            (_, HubMode::Disarmed) => (MUTED, "Disarmed"),
-                            (_, HubMode::Away) => (GREEN, "Away armed"),
-                            (_, HubMode::Stay) => (BLUE, "Stay armed"),
-                        };
-                        ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                            ui.painter().circle_filled(r.center(), 5.0, c);
-                            ui.label(RichText::new(format!("Alarm hub: {t}")).size(12.0).color(MUTED));
-                        });
+                    if nav_item(ui, icons::GEAR, "Settings", "Settings", self.tab == Tab::Me, 0) {
+                        self.tab = Tab::Me;
                     }
-                    ui.label(RichText::new(fmt_time(self.now as i64, "%a %d %b  %H:%M:%S")).size(12.0).color(MUTED));
                 });
             });
+        // Number keys switch screens, unless something is being typed or a window is open.
+        if self.add.is_none() && self.dev_form.is_none() && !ctx.wants_keyboard_input() {
+            const KEYS: [egui::Key; 5] = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
+            for (key, (tab, ..)) in KEYS.iter().zip(MENU) {
+                if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(*key)) {
+                    self.tab = tab;
+                }
+            }
+        }
     }
 
     fn ui_overlays(&mut self, ctx: &egui::Context) {
         if let Some(z) = self.alarm_zone {
             let name = self.saved.hub.zones.get(z).map(|z| z.name.clone()).unwrap_or_default();
-            egui::TopBottomPanel::top("alarm_banner").frame(Frame::default().fill(ACCENT).inner_margin(10.0)).show(ctx, |ui| {
+            egui::TopBottomPanel::top("alarm_banner").frame(Frame::default().fill(BAD).inner_margin(10.0)).show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("🚨  Alarm: Zone {} · {}", z + 1, name)).size(15.0).strong().color(Color32::WHITE));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -889,12 +882,12 @@ impl eframe::App for App {
         self.ui_overlays(ctx);
         self.ui_nav(ctx);
         match self.tab {
-            Tab::Live => self.ui_live_side(ctx),
             Tab::Playback => self.ui_playback_side(ctx),
             Tab::Messages => self.ui_messages_detail(ctx),
             _ => {}
         }
-        egui::CentralPanel::default().frame(Frame::default().fill(BG).inner_margin(18.0)).show(ctx, |ui| match self.tab {
+        let back = if self.tab == Tab::Live { look::NIGHT } else { BG };
+        egui::CentralPanel::default().frame(Frame::default().fill(back).inner_margin(18.0)).show(ctx, |ui| match self.tab {
             Tab::Home => self.ui_home(ui),
             Tab::Live => self.ui_live(ui),
             Tab::Playback => self.ui_playback(ui),

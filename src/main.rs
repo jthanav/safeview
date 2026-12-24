@@ -9,6 +9,10 @@ mod bills;
 
 use std::path::PathBuf;
 
+fn window_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(app::LOGO).unwrap_or_default()
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(|a| a == "clip").unwrap_or(false) {
@@ -38,7 +42,8 @@ fn main() -> eframe::Result<()> {
         .map(PathBuf::from);
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("SafeView")
+        .with_title("Vigil")
+        .with_icon(window_icon())
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([960.0, 620.0]);
     if screenshot.is_some() {
@@ -63,7 +68,7 @@ fn main() -> eframe::Result<()> {
     let _ = &mut options;
 
     eframe::run_native(
-        "SafeView",
+        "Vigil",
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, screenshot)))),
     )

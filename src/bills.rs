@@ -63,7 +63,7 @@ pub fn list_url(base: &str, branch: &str, date: &str, q: &str) -> String {
 /// Blocking; call off the UI thread.
 pub fn fetch(base: &str, token: &str, branch: &str, date: &str, q: &str) -> Result<Vec<Bill>, String> {
     if token.trim().is_empty() {
-        return Err("Please enter the CC.OS key in Me › CC.OS.".into());
+        return Err("Please enter the CC.OS key in Settings › CC.OS.".into());
     }
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(20)).build();
     let r = agent.get(&list_url(base, branch, date, q)).set("Authorization", &format!("Bearer {}", token.trim())).call();

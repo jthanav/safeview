@@ -39,7 +39,7 @@ impl App {
         if !self.album_loaded {
             self.load_album();
         }
-        ui.label(RichText::new("Me").size(22.0).strong().color(TEXT));
+        ui.label(RichText::new("Settings").size(22.0).strong().color(TEXT));
         ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let mut s = self.saved.settings.clone();
             let mut notify: Vec<(u32, String, bool)> = self.saved.devices.iter().map(|d| (d.id, d.name.clone(), d.notify)).collect();
@@ -184,7 +184,7 @@ impl App {
                 self.album_loaded = false;
             }
             card(ui, "About", |ui| {
-                ui.label(format!("SafeView {}", env!("CARGO_PKG_VERSION")));
+                ui.label(format!("Vigil {}", env!("CARGO_PKG_VERSION")));
                 ui.label(RichText::new("Demo cameras draw sample pictures with their own recordings and events. Cameras added by IP address show a still picture from the camera about once a second.").size(12.0).color(MUTED));
                 ui.label(RichText::new(format!("Data folder: {}", data_dir().display())).size(12.0).color(MUTED));
             });

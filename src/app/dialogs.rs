@@ -123,7 +123,7 @@ impl App {
                             ui.checkbox(&mut f.picks[i], format!("Ch {:02}  {}", c.id, c.name));
                             match c.online {
                                 Some(true) => ui.label(RichText::new("online").size(11.0).color(GREEN)),
-                                Some(false) => ui.label(RichText::new("offline").size(11.0).color(ACCENT)),
+                                Some(false) => ui.label(RichText::new("offline").size(11.0).color(BAD)),
                                 None => ui.label(""),
                             };
                         });
@@ -150,7 +150,7 @@ impl App {
                 ui.label(RichText::new("Demo cameras show sample pictures with their own recordings and events.").size(11.0).color(MUTED));
             }
             if !f.error.is_empty() {
-                ui.label(RichText::new(&f.error).color(ACCENT));
+                ui.label(RichText::new(&f.error).color(BAD));
             }
             ui.add_space(4.0);
             if ui.add(primary("Add").min_size(vec2(90.0, 30.0))).clicked() {
@@ -247,6 +247,8 @@ impl App {
         let mut open = true;
         let mut close = false;
         let serial = self.device(f.id).map(|d| d.serial.clone()).unwrap_or_default();
+        let is_camera = self.device(f.id).is_some_and(|d| d.is_camera());
+        let zones = self.saved.zones();
         egui::Window::new("Device Settings").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).open(&mut open).show(ctx, |ui| {
             ui.set_width(380.0);
             ui.label(RichText::new(format!("Serial No. {serial}")).size(12.0).color(MUTED));
@@ -254,6 +256,23 @@ impl App {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut f.name);
                 ui.end_row();
+                if is_camera {
+                    ui.label("Zone");
+                    ui.horizontal(|ui| {
+                        ui.add(TextEdit::singleline(&mut f.zone).hint_text("e.g. Inside shop").desired_width(180.0));
+                        if !zones.is_empty() {
+                            ui.menu_button("Choose", |ui| {
+                                for z in &zones {
+                                    if ui.button(z).clicked() {
+                                        f.zone = z.clone();
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.end_row();
+                }
                 if let Some((host, user, pass, ch, path)) = &mut f.net {
                     ui.label("Address");
                     ui.text_edit_singleline(host);
@@ -275,7 +294,7 @@ impl App {
             ui.checkbox(&mut f.notify, "Alarm notifications");
             ui.checkbox(&mut f.favorite, "Show in Favorites");
             if !f.error.is_empty() {
-                ui.label(RichText::new(&f.error).color(ACCENT));
+                ui.label(RichText::new(&f.error).color(BAD));
             }
             ui.horizontal(|ui| {
                 if ui.add(primary("Save")).clicked() {
@@ -291,12 +310,14 @@ impl App {
                         if let (Some((host, user, pass, _, path)), Some(Ok(channel))) = (&f.net, ch) {
                             d.kind = DeviceKind::NetCamera { host: host.trim().into(), user: user.clone(), password: pass.clone(), channel, path: path.clone() };
                         }
+                        self.saved.places.entry(f.id).or_default().zone = f.zone.trim().to_string();
+                        netcam::try_sign_in_again();
                         self.dirty = true;
                         close = true;
                     }
                 }
                 if !f.confirm_delete {
-                    if ui.button(RichText::new("Delete Device").color(ACCENT)).clicked() {
+                    if ui.button(RichText::new("Delete Device").color(BAD)).clicked() {
                         f.confirm_delete = true;
                     }
                 } else {
@@ -320,6 +341,10 @@ impl App {
 
     fn delete_device(&mut self, id: u32) {
         self.saved.devices.retain(|d| d.id != id);
+        self.saved.places.remove(&id);
+        if self.viewer == Some(id) {
+            self.close_viewer();
+        }
         for w in self.windows.iter_mut().chain(self.pb_cams.iter_mut()) {
             if *w == Some(id) {
                 *w = None;
@@ -376,7 +401,7 @@ impl App {
                     ui.label(format!("{}  {}", i + 1, z.name));
                     ui.label(RichText::new(z.ztype.label()).size(12.0).color(MUTED));
                     let (st, c) = if self.alarm_zone == Some(i) {
-                        ("Alarm", ACCENT)
+                        ("Alarm", BAD)
                     } else if self.entry.map_or(false, |(e, _)| e == i) {
                         ("Entry delay", ORANGE)
                     } else if z.bypassed {
