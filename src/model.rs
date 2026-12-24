@@ -362,6 +362,9 @@ pub struct Settings {
     pub notifications: bool,
     pub silenced: bool,
     pub default_hd: bool,
+    /// Minutes without use before the app locks itself; 0 = never.
+    #[serde(default)]
+    pub lock_after_mins: u32,
 }
 
 impl Default for Settings {
@@ -371,6 +374,7 @@ impl Default for Settings {
             notifications: true,
             silenced: false,
             default_hd: true,
+            lock_after_mins: 0,
         }
     }
 }
@@ -464,16 +468,18 @@ pub fn album_dir() -> PathBuf {
 
 pub fn load_saved(now: i64) -> Saved {
     let path = data_dir().join("state.json");
-    std::fs::read_to_string(path)
+    let mut s = std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| Saved::fresh(now))
+        .unwrap_or_else(|| Saved::fresh(now));
+    crate::vault::open_secrets(&mut s);
+    s
 }
 
 pub fn store_saved(s: &Saved) {
     let dir = data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(text) = serde_json::to_string_pretty(s) {
+    if let Ok(text) = serde_json::to_string_pretty(&crate::vault::sealed_copy(s)) {
         let tmp = dir.join("state.json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
             let _ = std::fs::rename(tmp, dir.join("state.json"));

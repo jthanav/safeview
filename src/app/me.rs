@@ -74,7 +74,11 @@ impl App {
                     ui.add(TextEdit::singleline(&mut cc.url).desired_width(280.0));
                     ui.end_row();
                     ui.label("Key");
-                    ui.add(TextEdit::singleline(&mut cc.token).password(true).desired_width(280.0));
+                    // An unreadable key shows as empty and stays until a new one is typed.
+                    let mut token = if crate::vault::is_sealed(&cc.token) { String::new() } else { cc.token.clone() };
+                    if ui.add(TextEdit::singleline(&mut token).password(true).desired_width(280.0)).changed() {
+                        cc.token = token;
+                    }
                     ui.end_row();
                     ui.label("Branch");
                     ui.add(TextEdit::singleline(&mut cc.branch).desired_width(60.0)).on_hover_text("1 = Pak Chong · empty = all branches");
@@ -126,6 +130,8 @@ impl App {
                 self.dirty = true;
                 self.rebuild_messages(false);
             }
+
+            card(ui, "App lock and passwords", |ui| self.ui_lock_settings(ui));
 
             let files = self.album.clone();
             let mut remove = None;
