@@ -18,6 +18,8 @@ dirs = "5"
 ureq = "2"
 md-5 = "0.10"
 base64 = "0.22"
+egui_glow = "=0.31.1"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"

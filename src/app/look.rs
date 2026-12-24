@@ -174,6 +174,33 @@ pub(super) fn dark_button(ui: &mut Ui, lines: &[&[(f32, f32)]], label: &str, hin
     if hint.is_empty() { resp } else { resp.on_hover_text(hint) }
 }
 
+/// A white card floating over the map. Clicks on it don't reach the map.
+pub(super) fn plate(ui: &mut Ui, id: &str, rect: Rect) {
+    ui.interact(rect, Id::new(("plate", id)), Sense::click_and_drag());
+    let shadow = egui::epaint::Shadow { offset: [0, 4], blur: 18, spread: 0, color: Color32::from_black_alpha(34) };
+    ui.painter().add(shadow.as_shape(rect, CornerRadius::same(14)));
+    ui.painter().rect_filled(rect, 14.0, CARD);
+}
+
+/// Button on a plate: icon, label or both. `on` = switched on.
+pub(super) fn light_button(ui: &mut Ui, lines: &[&[(f32, f32)]], label: &str, hint: &str, on: bool) -> Response {
+    let color = if on { Color32::WHITE } else { TEXT };
+    let g = ui.painter().layout_no_wrap(label.to_string(), bold(14.0), color);
+    let ic = if lines.is_empty() { 0.0 } else { 26.0 };
+    let w = if label.is_empty() { 40.0 } else { g.size().x + ic + 24.0 };
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+    let fill = if on { TEXT } else if resp.hovered() { SOFT } else { Color32::TRANSPARENT };
+    ui.painter().rect_filled(rect, 10.0, fill);
+    if ic > 0.0 {
+        let c = if label.is_empty() { rect.center() } else { rect.left_center() + vec2(22.0, 0.0) };
+        icon(ui.painter(), lines, c, 19.0, color);
+    }
+    ui.painter().galley(Pos2::new(rect.left() + 12.0 + ic, rect.center().y - g.size().y / 2.0), g, color);
+    focus_ring(ui, &resp, rect, 10.0);
+    describe(&resp, if label.is_empty() { hint } else { label }, Some(on));
+    if hint.is_empty() { resp } else { resp.on_hover_text(hint) }
+}
+
 /// An on/off switch with its label on the left.
 pub(super) fn switch(ui: &mut Ui, text: &str, on: &mut bool, color: Color32) -> Response {
     let g = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(14.0), color);
