@@ -25,7 +25,7 @@ impl App {
         let mut files: Vec<PathBuf> = std::fs::read_dir(album_dir())
             .map(|rd| {
                 rd.filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("png" | "gif")))
+                    .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("png" | "gif" | "jpg")))
                     .collect()
             })
             .unwrap_or_default();
