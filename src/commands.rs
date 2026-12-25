@@ -1,6 +1,6 @@
 //! The commands behind both `vigil …` and the MCP tools. Arguments arrive as a JSON object,
 //! so the two ways in behave the same. Sign-ins and keys never appear in an answer.
-use crate::bills::{self, Bill};
+use crate::bills::{self, Bill, CheckKind, Load};
 use crate::control::{self, Order, Screen};
 use crate::model::*;
 use crate::{netcam, scene, vault, video};
@@ -307,11 +307,14 @@ fn out_path(out: Option<&str>, name: &str) -> Result<PathBuf, Fail> {
 
 // ---------------------------------------------------------------- bills
 
-fn fetch_bills(s: &Saved, args: &Value, search: &str) -> Result<(String, Vec<Bill>), Fail> {
+fn day_of(args: &Value) -> Result<String, Fail> {
     let day = text(args, "date").unwrap_or_else(|| "today".into());
-    let day = parse_day(&day, now()).ok_or_else(|| usage(format!("\"{day}\" is not a date. Use today, yesterday or 2026-12-24.")))?.to_string();
-    let c = &s.ccos;
-    let list = bills::fetch(&c.url, &c.token, &c.branch, &day, search)?;
+    Ok(parse_day(&day, now()).ok_or_else(|| usage(format!("\"{day}\" is not a date. Use today, yesterday or 2026-12-24.")))?.to_string())
+}
+
+fn fetch_bills(s: &Saved, args: &Value, search: &str) -> Result<(String, Vec<Bill>), Fail> {
+    let day = day_of(args)?;
+    let list = bills::fetch(&s.ccos, &day, search)?;
     Ok((day, list))
 }
 
@@ -329,6 +332,71 @@ pub fn bill_list(args: &Value) -> Answer {
     Ok(json!({ "date": day, "count": rows.len(), "total": (total * 100.0).round() / 100.0 + 0.0, "bills": rows }))
 }
 
+/// Cancelled bills, returns and large discounts, with the camera and the time to look at.
+pub fn check_list(args: &Value) -> Answer {
+    let s = saved()?;
+    let day = day_of(args)?;
+    let list = bills::fetch_checks(&s.ccos, &day)?;
+    let camera = cashier_camera(&s).map(|d| d.name.clone());
+    let before = s.ccos.before_secs;
+    let rows: Vec<Value> = list
+        .iter()
+        .map(|c| {
+            let mut v = json!({
+                "what": c.what(), "no": c.no, "time": c.at_lsec().map(show_time), "customer": c.customer,
+                "amount": c.amount, "bill_total": c.bill_total, "by": c.by,
+                "look_from": c.at_lsec().map(|t| show_time(t - before)),
+            });
+            if c.kind == CheckKind::Discount {
+                v["percent"] = json!((c.percent() * 10.0).round() / 10.0);
+            } else {
+                v["reason"] = json!(c.reason);
+                v["sale_no"] = json!(c.bill_no);
+                v["sale_time"] = json!(c.bill_lsec().map(show_time));
+            }
+            if c.waiting {
+                v["waiting_for_approval"] = json!(true);
+            }
+            v
+        })
+        .collect();
+    Ok(json!({ "date": day, "count": rows.len(), "camera": camera, "checks": rows }))
+}
+
+fn load_json(s: &Saved, l: &Load) -> Value {
+    let camera = load_camera(s, l).map(|d| d.name.clone());
+    let items: Vec<Value> = l.items.iter().map(|i| json!({ "name": i.name, "unit": i.unit, "qty": i.qty, "loaded": i.loaded, "cancelled_or_returned": i.cut })).collect();
+    json!({
+        "no": l.no, "bill_no": l.bill_no, "customer": l.customer, "warehouse": l.warehouse_name,
+        "opened": l.opened_lsec().map(show_time), "loaded": l.loaded_lsec().map(show_time), "loaded_by": l.loader,
+        "camera": camera, "look_from": l.loaded_lsec().map(|t| show_time(t - s.ccos.load_before_secs)), "items": items,
+    })
+}
+
+/// Load bills of a day, or those of one bill number from any day.
+pub fn load_list(args: &Value) -> Answer {
+    let s = saved()?;
+    let search = text(args, "search").unwrap_or_default();
+    if bills::is_doc_no(&search) && text(args, "date").is_none() {
+        let rows: Vec<Value> = bills::find_loads(&s.ccos, &search)?.iter().map(|l| load_json(&s, l)).collect();
+        return Ok(json!({ "count": rows.len(), "loads": rows }));
+    }
+    let day = day_of(args)?;
+    let rows: Vec<Value> = bills::fetch_loads(&s.ccos, &day, &search)?.iter().map(|l| load_json(&s, l)).collect();
+    Ok(json!({ "date": day, "count": rows.len(), "loads": rows }))
+}
+
+/// Same choice as the Bills screen.
+fn cashier_camera(s: &Saved) -> Option<&Device> {
+    s.devices.iter().find(|d| d.is_camera() && Some(d.id) == s.ccos.cashier_cam).or_else(|| s.devices.iter().find(|d| channel_of(d).is_some()))
+}
+
+/// The yard camera chosen for the warehouse on the Bills screen.
+fn load_camera<'a>(s: &'a Saved, l: &Load) -> Option<&'a Device> {
+    let id = *s.ccos.load_cams.get(&l.warehouse?)?;
+    s.devices.iter().find(|d| d.is_camera() && d.id == id)
+}
+
 fn pick_bill(list: Vec<Bill>, no: &str, day: &str) -> Result<Bill, Fail> {
     let same = |b: &Bill| b.no.as_deref().map_or(false, |n| n.eq_ignore_ascii_case(no));
     let mut hits: Vec<Bill> = if list.iter().any(same) { list.into_iter().filter(|b| same(b)).collect() } else { list };
@@ -339,7 +407,8 @@ fn pick_bill(list: Vec<Bill>, no: &str, day: &str) -> Result<Bill, Fail> {
     }
 }
 
-/// Where a recording starts: a camera and a time, or a bill (then the cashier camera, a little before it).
+/// Where a recording starts: a camera and a time, or a bill (then the cashier camera, a little before it),
+/// or a load bill (then the yard camera of its warehouse, some time before it was loaded).
 struct Spot {
     camera: Device,
     at: i64,
@@ -359,16 +428,17 @@ fn find_spot(args: &Value, time_key: &str) -> Result<Spot, Fail> {
     if text(args, time_key).is_some() {
         return Err(usage(format!("Give either a bill or {time_key}, not both.")));
     }
-    let camera = match text(args, "camera") {
-        Some(c) => find_camera(&s.devices, &c)?,
-        // Same choice as the Bills screen.
-        None => s
-            .devices
-            .iter()
-            .find(|d| d.is_camera() && Some(d.id) == s.ccos.cashier_cam)
-            .or_else(|| s.devices.iter().find(|d| channel_of(d).is_some()))
-            .ok_or_else(|| usage("No cashier camera is set. Choose it in Me › CC.OS, or give a camera."))?,
-    };
+    let asked = text(args, "camera").map(|c| find_camera(&s.devices, &c)).transpose()?;
+    if bills::is_load_no(&no) {
+        let l = bills::find_loads(&s.ccos, &no)?.into_iter().next().ok_or_else(|| no_data(format!("No load bill \"{no}\". Give the whole number.")))?;
+        let done = l.loaded_lsec().ok_or_else(|| no_data(format!("{no} is not fully loaded yet.")))?;
+        let camera = asked
+            .or_else(|| load_camera(&s, &l))
+            .ok_or_else(|| usage(format!("No camera is set for {}. Choose it on the Bills screen under Loads, or give a camera.", l.warehouse_name)))?;
+        let before = s.ccos.load_before_secs.max(0);
+        return Ok(Spot { camera: camera.clone(), at: done - before, bill: Some(load_json(&s, &l)), before });
+    }
+    let camera = asked.or_else(|| cashier_camera(&s)).ok_or_else(|| usage("No cashier camera is set. Choose it in Me › CC.OS, or give a camera."))?;
     let (day, list) = fetch_bills(&s, args, &no)?;
     let b = pick_bill(list, &no, &day)?;
     let closed = b.at_lsec().ok_or_else(|| no_data("CC.OS gave no time for that bill."))?;
