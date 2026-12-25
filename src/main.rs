@@ -1,14 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod app;
-mod map3d;
-mod model;
-mod netcam;
-mod scene;
-mod vault;
-mod video;
-mod bills;
-
+use safeview::{app, video};
 use std::path::PathBuf;
 
 fn window_icon() -> egui::IconData {

@@ -133,6 +133,15 @@ fn entry_or_new() -> Result<Entry, String> {
     Ok(e)
 }
 
+/// Look again next time: a program that runs for days (`vigil mcp`) must notice a new lock code.
+/// A refusal is remembered, so macOS does not ask again at every command.
+pub fn look_again() {
+    let mut c = CACHE.lock().unwrap();
+    if matches!(*c, Some(Ok(_))) {
+        *c = None;
+    }
+}
+
 /// Why passwords cannot be protected right now, if so.
 pub fn problem() -> Option<String> {
     entry().err()

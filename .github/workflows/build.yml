@@ -31,14 +31,14 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/safeview.exe dist/
+          Copy-Item target/release/safeview.exe, target/release/vigil.exe dist/
           Invoke-WebRequest https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip -OutFile ff.zip
           Expand-Archive ff.zip -DestinationPath ff
           Get-ChildItem ff -Recurse -Filter ffmpeg.exe | Select-Object -First 1 | Copy-Item -Destination dist/
           Get-ChildItem dist
       - name: Package (Mac)
         if: runner.os == 'macOS'
-        run: mkdir dist && cp target/release/safeview dist/ && chmod +x dist/safeview
+        run: mkdir dist && cp target/release/safeview target/release/vigil dist/ && chmod +x dist/safeview dist/vigil
       - name: Zip for download page
         shell: bash
         run: |
@@ -56,6 +56,7 @@ jobs:
             ดาวน์โหลด SafeView ตัวล่าสุด (อัปเดตเองทุกครั้งที่แก้โค้ด)
             - Windows: SafeView-windows.zip → แตก zip → เปิด safeview.exe (มี ffmpeg ในตัว)
             - Mac: SafeView-mac.zip → แตก zip → คลิกขวาที่ safeview → Open (ครั้งแรก) · วิดีโอลื่นต้องมี ffmpeg (brew install ffmpeg) ไม่มี = ภาพนิ่งวินาทีละภาพ
+            - สั่งงานด้วยคำสั่งหรือ Claude: ใช้ไฟล์ vigil ในโฟลเดอร์เดียวกัน (วิธีใช้: docs/cli-mcp-th.md)
             commit ${{ github.sha }}
           files: SafeView-*.zip
           overwrite_files: true
