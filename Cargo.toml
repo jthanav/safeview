@@ -2,10 +2,16 @@
 name = "safeview"
 version = "0.1.0"
 edition = "2021"
+default-run = "safeview"
 
 [[bin]]
 name = "safeview"
 path = "src/main.rs"
+
+# Command line and MCP server (docs/cli-mcp-th.md).
+[[bin]]
+name = "vigil"
+path = "src/bin/vigil.rs"
 
 [dependencies]
 eframe = "=0.31.1"
@@ -18,6 +24,7 @@ dirs = "5"
 ureq = "2"
 md-5 = "0.10"
 base64 = "0.22"
+getrandom = "0.2"
 chacha20poly1305 = "0.10"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 sha2 = "0.10"

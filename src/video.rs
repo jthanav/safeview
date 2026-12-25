@@ -29,6 +29,9 @@ pub fn ffmpeg_path() -> Option<PathBuf> {
                 tries.push(dir.join(exe));
             }
             tries.push(PathBuf::from(exe));
+            // Programs started from the Dock or by Claude Desktop don't get Homebrew's PATH.
+            #[cfg(target_os = "macos")]
+            tries.extend(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].map(PathBuf::from));
             tries.into_iter().find(|p| {
                 let mut c = Command::new(p);
                 c.arg("-version").stdout(Stdio::null()).stderr(Stdio::null());
@@ -284,16 +287,78 @@ pub fn clip_cli(args: &[String]) -> Result<String, String> {
     let secs: u32 = get("--secs").unwrap_or_else(|| "60".into()).parse().map_err(|_| "--secs must be a number")?;
     let start = chrono::NaiveDateTime::parse_from_str(&from, "%Y-%m-%d %H:%M:%S").map_err(|_| "--from must look like 2026-12-09 10:30:00")?;
     let out = get("-o").unwrap_or_else(|| format!("clip_ch{ch}_{}.mp4", start.format("%Y%m%d_%H%M%S")));
-    let ff = ffmpeg_path().ok_or("ffmpeg was not found (put ffmpeg next to safeview or on PATH).")?;
     let url = playback_url(&host, &user, &pass, ch, start.and_utc().timestamp());
-    let mut c = Command::new(ff);
-    c.args(["-hide_banner", "-loglevel", "error", "-y", "-rtsp_transport", "tcp", "-timeout", "10000000", "-i"])
-        .arg(&url)
-        .args(["-t", &secs.to_string(), "-an", "-c:v", "copy", "-movflags", "+faststart"])
-        .arg(&out);
-    let st = c.status().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
-    if !st.success() {
-        return Err("ffmpeg could not save the clip (check address, password and that a recording exists).".into());
-    }
+    save_clip(&url, secs, std::path::Path::new(&out))?;
     Ok(out)
+}
+
+/// ffmpeg repeats the address, sign-in included, in its messages; take the sign-in out.
+fn hide_sign_in(text: &str, url: &str) -> String {
+    match url.strip_prefix("rtsp://").and_then(|u| u.rsplit_once('@')) {
+        Some((auth, _)) => text.replace(&format!("{auth}@"), ""),
+        None => text.to_string(),
+    }
+}
+
+fn recording_error(stderr: &[u8], url: &str) -> String {
+    let text = hide_sign_in(&String::from_utf8_lossy(stderr), url);
+    if text.contains("401") {
+        return "Wrong user name or password.".into();
+    }
+    if ["Connection refused", "timed out", "No route to host", "unreachable", "Host is down"].iter().any(|m| text.contains(m)) {
+        return "Device connection exception: the recorder did not answer.".into();
+    }
+    let last = text.lines().last().unwrap_or("").trim();
+    format!("No recording could be read at that time. {last}").trim().to_string()
+}
+
+/// Saves `secs` seconds of a recording as MP4 without re-encoding. Blocking, about as long as the clip itself.
+/// The file only appears under its own name once it is complete.
+pub fn save_clip(url: &str, secs: u32, out: &std::path::Path) -> Result<(), String> {
+    let ff = ffmpeg_path().ok_or("ffmpeg was not found (put ffmpeg next to safeview or on PATH).")?;
+    let mut part = out.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    let mut c = Command::new(ff);
+    c.args(["-hide_banner", "-loglevel", "error", "-y", "-rtsp_transport", "tcp", "-timeout", "10000000", "-i", url])
+        .args(["-t", &secs.to_string(), "-an", "-c:v", "copy", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&part)
+        .stdin(Stdio::null());
+    hide_window(&mut c);
+    let r = c.output().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+    let size = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    if !r.status.success() || size == 0 {
+        let _ = std::fs::remove_file(&part);
+        return Err(recording_error(&r.stderr, url));
+    }
+    std::fs::rename(&part, out).map_err(|e| format!("Could not save {}: {e}", out.display()))
+}
+
+/// One picture (JPEG) out of a recording.
+pub fn recorded_picture(url: &str) -> Result<Vec<u8>, String> {
+    let ff = ffmpeg_path().ok_or("ffmpeg was not found (put ffmpeg next to safeview or on PATH).")?;
+    let mut c = Command::new(ff);
+    c.args(["-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp", "-timeout", "10000000", "-i", url])
+        .args(["-an", "-frames:v", "1", "-q:v", "3", "-c:v", "mjpeg", "-f", "image2pipe", "-"])
+        .stdin(Stdio::null());
+    hide_window(&mut c);
+    let r = c.output().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+    if !r.status.success() || r.stdout.is_empty() {
+        return Err(recording_error(&r.stderr, url));
+    }
+    Ok(r.stdout)
+}
+
+#[cfg(test)]
+mod clip_tests {
+    use super::*;
+
+    #[test]
+    fn password_never_shows_in_errors() {
+        let url = playback_url("192.168.1.100", "cctvapi", "p@ss", 1, 0);
+        let e = recording_error(format!("Error opening input file {url}.").as_bytes(), &url);
+        assert!(!e.contains("p%40ss") && !e.contains("cctvapi"), "{e}");
+        assert!(e.contains("192.168.1.100"));
+        assert_eq!(recording_error(b"method DESCRIBE failed: 401 Unauthorized", &url), "Wrong user name or password.");
+    }
 }

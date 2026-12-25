@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 
 mod bills_tab;
+mod control;
 mod dialogs;
 mod home;
 mod live;
@@ -256,6 +257,8 @@ pub struct App {
     job_rx: mpsc::Receiver<String>,
     dirty: bool,
     last_save: f64,
+    /// Orders from the `vigil` command line and MCP server.
+    control: Option<crate::control::Server>,
     lock: lock::LockState,
 }
 
@@ -348,9 +351,11 @@ impl App {
             // The first save encrypts passwords that an older version left readable in state.json.
             dirty: true,
             last_save: now,
+            control: None,
             lock: Default::default(),
         };
         if app.screenshot.is_none() {
+            app.control = crate::control::Server::start(cc.egui_ctx.clone()).ok();
             app.lock = lock::LockState::at_start(now);
         }
         app.set_month_from(now);
@@ -921,6 +926,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_state(ctx);
         self.update_lock(ctx);
+        self.handle_control(ctx);
         if self.lock.locked {
             self.ui_lock(ctx);
         } else {
