@@ -115,6 +115,9 @@ fn full_url(host: &str, path: &str) -> String {
 
 /// GET with Basic or Digest sign-in (asks once without, then answers the challenge).
 pub fn get_bytes(agent: &ureq::Agent, url: &str, user: &str, pass: &str, nc: u32) -> Result<Vec<u8>, String> {
+    if crate::vault::is_sealed(pass) {
+        return Err("The saved password could not be read. Type it in again in Device Settings.".into());
+    }
     let uri = url
         .splitn(4, '/')
         .nth(3)
