@@ -17,6 +17,7 @@ mod dialogs;
 mod home;
 mod icons;
 mod live;
+mod lock;
 mod look;
 mod map;
 mod me;
@@ -95,7 +96,7 @@ const MENU: [(Tab, &[&[(f32, f32)]], &str); 6] = [
 ];
 
 fn nav_item(ui: &mut Ui, lines: &[&[(f32, f32)]], label: &str, hint: &str, selected: bool, badge: usize) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 60.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 56.0), Sense::click());
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 14.0, PINK);
@@ -103,8 +104,8 @@ fn nav_item(ui: &mut Ui, lines: &[&[(f32, f32)]], label: &str, hint: &str, selec
         p.rect_filled(rect, 14.0, look::SOFT);
     }
     let color = if selected { ACCENT_INK } else { MUTED };
-    look::icon(p, lines, rect.center_top() + vec2(0.0, 21.0), 23.0, color);
-    p.text(rect.center_top() + vec2(0.0, 45.0), Align2::CENTER_CENTER, label, look::bold(13.0), color);
+    look::icon(p, lines, rect.center_top() + vec2(0.0, 19.0), 22.0, color);
+    p.text(rect.center_top() + vec2(0.0, 42.0), Align2::CENTER_CENTER, label, look::bold(13.0), color);
     if badge > 0 {
         let txt = if badge > 99 { "99+".to_string() } else { badge.to_string() };
         let c = rect.center_top() + vec2(17.0, 12.0);
@@ -274,6 +275,7 @@ pub struct App {
     job_rx: mpsc::Receiver<String>,
     dirty: bool,
     last_save: f64,
+    lock: lock::LockState,
 }
 
 impl App {
@@ -356,9 +358,14 @@ impl App {
             album_loaded: false,
             job_tx,
             job_rx,
-            dirty: false,
+            // The first save encrypts passwords that an older version left readable in state.json.
+            dirty: true,
             last_save: now,
+            lock: Default::default(),
         };
+        if app.screenshot.is_none() {
+            app.lock = lock::LockState::at_start(now);
+        }
         app.set_month_from(now);
         let cams = app.camera_ids();
         app.show_in_live(&cams);
@@ -366,7 +373,7 @@ impl App {
             app.pb_cams[0] = Some(*first);
         }
         app.rebuild_messages(true);
-        // For checking other screens: SAFEVIEW_TAB=map|home|playback|bills|messages|me
+        // For checking other screens: SAFEVIEW_TAB=map|home|playback|bills|messages|me|lock
         app.tab = match std::env::var("SAFEVIEW_TAB").as_deref() {
             Ok("map") => Tab::Map,
             Ok("home") => Tab::Home,
@@ -377,6 +384,10 @@ impl App {
                 Tab::Messages
             }
             Ok("me") => Tab::Me,
+            Ok("lock") if app.screenshot.is_some() => {
+                app.lock.locked = true;
+                Tab::Live
+            }
             _ => Tab::Live,
         };
         app.load_map();
@@ -609,6 +620,7 @@ impl App {
         // Cameras on screen in Live, and the one picked on the map, play video; the rest send a still picture now and then.
         // The grid always uses the small stream, only the camera shown large may use the full one.
         let on_screen: Vec<u32> = match self.tab {
+            _ if self.lock.locked => Vec::new(),
             Tab::Live => self.windows.iter().flatten().copied().collect(),
             Tab::Map => self.map.selected().into_iter().collect(),
             _ => Vec::new(),
@@ -803,6 +815,9 @@ impl App {
                     if nav_item(ui, icons::GEAR, "Settings", "Settings", self.tab == Tab::Me, 0) {
                         self.tab = Tab::Me;
                     }
+                    if self.lock.enabled {
+                        self.ui_lock_now(ui);
+                    }
                 });
             });
         // Number keys switch screens, unless something is being typed or a window is open.
@@ -887,9 +902,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_state(ctx);
+impl App {
+    fn ui_unlocked(&mut self, ctx: &egui::Context) {
         self.ui_overlays(ctx);
         self.ui_nav(ctx);
         match self.tab {
@@ -910,6 +924,18 @@ impl eframe::App for App {
             Tab::Me => self.ui_me(ui, ctx),
         });
         self.ui_dialogs(ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_state(ctx);
+        self.update_lock(ctx);
+        if self.lock.locked {
+            self.ui_lock(ctx);
+        } else {
+            self.ui_unlocked(ctx);
+        }
         self.handle_screenshot(ctx);
         if self.screenshot.is_some() {
             ctx.request_repaint();

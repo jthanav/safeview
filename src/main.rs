@@ -5,6 +5,7 @@ mod map3d;
 mod model;
 mod netcam;
 mod scene;
+mod vault;
 mod video;
 mod bills;
 

@@ -209,7 +209,7 @@ impl App {
     pub(super) fn open_dev_form(&mut self, id: u32) {
         let Some(d) = self.device(id).cloned() else { return };
         let net = match &d.kind {
-            DeviceKind::NetCamera { host, user, password, channel, path } => Some((host.clone(), user.clone(), password.clone(), channel.to_string(), path.clone())),
+            DeviceKind::NetCamera { host, user, password, channel, path } => Some((host.clone(), user.clone(), if crate::vault::is_sealed(password) { String::new() } else { password.clone() }, channel.to_string(), path.clone())),
             _ => None,
         };
         self.dev_form = Some(DevForm { id, name: d.name, notify: d.notify, favorite: d.favorite, net, zone: self.saved.zone(id).to_string(), confirm_delete: false, error: String::new() });

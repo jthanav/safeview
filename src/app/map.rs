@@ -174,7 +174,8 @@ impl App {
     /// Opens the map imported earlier, or a map file the app was started with.
     pub(super) fn load_map(&mut self) {
         let given = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.extension().is_some_and(|e| e == "vigilmap"));
-        if let Some(path) = given {
+        // Behind the lock screen nothing may change.
+        if let Some(path) = given.filter(|_| !self.lock.locked) {
             self.tab = Tab::Map;
             self.import_map(&path);
             if self.map.imported {
