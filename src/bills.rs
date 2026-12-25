@@ -65,6 +65,9 @@ pub fn fetch(base: &str, token: &str, branch: &str, date: &str, q: &str) -> Resu
     if token.trim().is_empty() {
         return Err("Please enter the CC.OS key in Me › CC.OS.".into());
     }
+    if crate::vault::is_sealed(token) {
+        return Err("The saved CC.OS key could not be read. Type it in again in Me › CC.OS.".into());
+    }
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(20)).build();
     let r = agent.get(&list_url(base, branch, date, q)).set("Authorization", &format!("Bearer {}", token.trim())).call();
     let text = match r {

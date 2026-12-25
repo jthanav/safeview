@@ -3,7 +3,7 @@
 use crate::bills::{self, Bill};
 use crate::control::{self, Order, Screen};
 use crate::model::*;
-use crate::{netcam, scene, video};
+use crate::{netcam, scene, vault, video};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -126,8 +126,21 @@ fn past_time(s: &str) -> Result<i64, Fail> {
 
 // ---------------------------------------------------------------- cameras
 
-fn saved() -> Saved {
-    load_saved(now())
+/// With a lock code set, commands only work while the app is open and unlocked.
+fn saved() -> Result<Saved, Fail> {
+    vault::look_again();
+    if vault::has_lock() {
+        may_use(control::send(&Order::State))?;
+    }
+    Ok(load_saved(now()))
+}
+
+fn may_use(app: Result<Value, control::SendError>) -> Result<(), Fail> {
+    match app {
+        Ok(_) => Ok(()),
+        Err(control::SendError::NotOpen) => Err(Fail::from(control::LOCKED.to_string())),
+        Err(control::SendError::Failed(e)) => Err(Fail::from(e)),
+    }
 }
 
 fn channel_of(d: &Device) -> Option<u32> {
@@ -170,13 +183,13 @@ fn find_camera<'a>(devices: &'a [Device], wanted: &str) -> Result<&'a Device, Fa
 }
 
 pub fn cameras() -> Answer {
-    let s = saved();
+    let s = saved()?;
     let list: Vec<Value> = s.devices.iter().filter(|d| d.is_camera()).map(camera_json).collect();
     Ok(json!({ "cameras": list }))
 }
 
 pub fn status() -> Answer {
-    let s = saved();
+    let s = saved()?;
     let app = match control::send(&Order::State) {
         Ok(v) => json!({ "open": true, "state": v }),
         Err(control::SendError::NotOpen) => json!({ "open": false }),
@@ -242,7 +255,7 @@ fn encode_jpeg(img: &image::DynamicImage) -> Result<Vec<u8>, Fail> {
 
 /// A picture from now, or from the recording when `at` is given.
 pub fn snapshot(args: &Value) -> Result<Picture, Fail> {
-    let s = saved();
+    let s = saved()?;
     let d = find_camera(&s.devices, &need(args, "camera")?)?;
     let at = text(args, "at").map(|t| past_time(&t)).transpose()?;
     let when = at.unwrap_or_else(now);
@@ -310,7 +323,7 @@ fn bill_json(b: &Bill) -> Value {
 }
 
 pub fn bill_list(args: &Value) -> Answer {
-    let (day, list) = fetch_bills(&saved(), args, &text(args, "search").unwrap_or_default())?;
+    let (day, list) = fetch_bills(&saved()?, args, &text(args, "search").unwrap_or_default())?;
     let total: f64 = list.iter().filter(|b| !b.cancelled).map(|b| b.total).sum();
     let rows: Vec<Value> = list.iter().map(bill_json).collect();
     Ok(json!({ "date": day, "count": rows.len(), "total": (total * 100.0).round() / 100.0 + 0.0, "bills": rows }))
@@ -335,7 +348,7 @@ struct Spot {
 }
 
 fn find_spot(args: &Value, time_key: &str) -> Result<Spot, Fail> {
-    let s = saved();
+    let s = saved()?;
     let Some(no) = text(args, "bill") else {
         let (cam, at) = match (text(args, "camera"), text(args, time_key)) {
             (Some(c), Some(t)) => (c, t),
@@ -411,7 +424,7 @@ fn tell_open(order: Order) -> Answer {
 }
 
 pub fn show(args: &Value) -> Answer {
-    let s = saved();
+    let s = saved()?;
     let wanted: Vec<String> = match args.get("cameras") {
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(String::from).or_else(|| v.as_u64().map(|n| n.to_string()))).collect(),
         _ => Vec::new(),
@@ -473,7 +486,7 @@ pub fn open(args: &Value) -> Answer {
 }
 
 pub fn rename(args: &Value) -> Answer {
-    let s = saved();
+    let s = saved()?;
     let d = find_camera(&s.devices, &need(args, "camera")?)?;
     let name = need(args, "name")?;
     if s.devices.iter().any(|o| o.id != d.id && o.name.eq_ignore_ascii_case(&name)) {
@@ -522,6 +535,13 @@ mod tests {
         assert_eq!(id("1201"), Ok(2));
         assert!(id(" yar").unwrap_err().contains("several"));
         assert!(id("").is_err() && id("kitchen").is_err());
+    }
+
+    #[test]
+    fn locked_or_closed_app_refuses_when_a_code_is_set() {
+        assert!(may_use(Ok(json!({}))).is_ok());
+        assert_eq!(may_use(Err(control::SendError::NotOpen)).unwrap_err().text, control::LOCKED);
+        assert!(may_use(Err(control::SendError::Failed("x".into()))).is_err());
     }
 
     #[test]

@@ -7,7 +7,7 @@ impl App {
     pub(super) fn handle_control(&mut self, ctx: &egui::Context) {
         while let Some(r) = self.control.as_ref().and_then(|c| c.rx.try_recv().ok()) {
             let to_front = matches!(r.order, Order::Open { .. } | Order::Show { .. } | Order::Play { .. });
-            let answer = self.carry_out(r.order);
+            let answer = if self.lock.locked { Err(crate::control::LOCKED.to_string()) } else { self.carry_out(r.order) };
             if to_front && answer.is_ok() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
