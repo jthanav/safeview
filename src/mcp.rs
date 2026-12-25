@@ -79,7 +79,7 @@ fn tools() -> Vec<Tool> {
             "Open a screen",
             "Opens the app on one of its screens.",
             false,
-            object(json!({ "screen": { "type": "string", "enum": ["home", "live", "playback", "bills", "messages", "me"] } }), json!(["screen"])),
+            object(json!({ "screen": { "type": "string", "enum": ["map", "home", "live", "playback", "bills", "messages", "me"] } }), json!(["screen"])),
         ),
         t("vigil_rename_camera", "Rename a camera", "Changes a camera's name in the app. The recorder keeps its own name.", false, object(json!({ "camera": text(CAMERA), "name": text("The new name") }), json!(["camera", "name"]))),
     ]

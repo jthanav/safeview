@@ -4,6 +4,7 @@ pub mod bills;
 pub mod cli;
 pub mod commands;
 pub mod control;
+pub mod map3d;
 pub mod mcp;
 pub mod model;
 pub mod netcam;

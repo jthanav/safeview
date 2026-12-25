@@ -409,6 +409,22 @@ pub struct Saved {
 pub struct Place {
     /// Part of the shop, e.g. "Inside shop"; empty = not set.
     pub zone: String,
+    /// Where it hangs on the store map; None = not placed yet.
+    pub pin: Option<Pin>,
+}
+
+/// A camera on the store map. Metres from the middle of the map, and degrees.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
+pub struct Pin {
+    pub x: f32,
+    pub z: f32,
+    pub height: f32,
+    /// Where it looks: 0 = toward the bottom of the map, 90 = to the right.
+    pub dir: f32,
+    /// Width of its view.
+    pub fov: f32,
+    /// How far it sees clearly.
+    pub range: f32,
 }
 
 /// Where to read bills (CC.OS) and which camera films the cashier.
@@ -471,6 +487,29 @@ impl Saved {
             }
         }
         out
+    }
+
+    pub fn pin(&self, id: u32) -> Option<Pin> {
+        self.places.get(&id)?.pin
+    }
+
+    /// Puts recorder cameras where an imported map says their channel hangs. Cameras that
+    /// are already on the map stay put. Returns how many were placed.
+    pub fn place_from_plan(&mut self, plan: &[crate::map3d::PlanCamera]) -> usize {
+        let mut placed = 0;
+        for c in plan.iter().filter(|c| c.sure) {
+            // Two recorders can share a channel number; the map means the first.
+            let Some(d) = self.devices.iter().find(|d| matches!(d.kind, DeviceKind::NetCamera { channel, .. } if channel == c.channel)) else { continue };
+            let place = self.places.entry(d.id).or_default();
+            if place.pin.is_none() {
+                place.pin = Some(Pin { x: c.x, z: c.z, height: c.height, dir: c.dir, fov: c.fov, range: c.range });
+                placed += 1;
+            }
+            if place.zone.is_empty() {
+                place.zone = c.zone.clone();
+            }
+        }
+        placed
     }
 
     pub fn fresh(now: i64) -> Self {
@@ -588,6 +627,23 @@ mod tests {
                 assert!(r * c >= n, "{per} {n}");
             }
         }
+    }
+
+    #[test]
+    fn a_map_places_cameras_by_channel() {
+        let cam = |id, channel| Device { id, name: String::new(), serial: String::new(), kind: DeviceKind::NetCamera { host: "h".into(), user: String::new(), password: String::new(), channel, path: String::new() }, favorite: false, notify: false };
+        let mut s = Saved::fresh(0);
+        s.devices = vec![cam(1, 8), cam(2, 9), cam(3, 30)];
+        s.places.insert(2, Place { zone: "Mine".into(), pin: None });
+        let plan = |channel, sure| crate::map3d::PlanCamera { channel, zone: "Yard".into(), x: channel as f32, z: 0.0, height: 4.0, dir: 0.0, fov: 90.0, range: 12.0, sure };
+        let plans = [plan(8, true), plan(9, true), plan(30, false), plan(31, true)];
+        assert_eq!(s.place_from_plan(&plans), 2);
+        assert_eq!((s.zone(1), s.zone(2)), ("Yard", "Mine"));
+        assert!(s.pin(3).is_none());
+        // A camera the user moved is not moved back by importing again.
+        s.places.get_mut(&1).unwrap().pin.as_mut().unwrap().x = 99.0;
+        assert_eq!(s.place_from_plan(&plans), 0);
+        assert_eq!(s.pin(1).unwrap().x, 99.0);
     }
 
     #[test]

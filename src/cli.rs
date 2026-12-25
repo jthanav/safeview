@@ -21,7 +21,7 @@ const CMDS: [Cmd; 12] = [
     Cmd { name: "show", words: &["cameras…"], flags: &["quality"], usage: "show <camera>, <camera> … | all [--quality hd|basic]", about: "Show cameras in the app's Live View" },
     Cmd { name: "play", words: &["camera…"], flags: &["at", "bill", "date"], usage: "play <camera> --at TIME\n  vigil play --bill NO [--date DAY]", about: "Play a recording in the app" },
     Cmd { name: "player", words: &["action", "to…"], flags: &[], usage: "player pause | resume | seek TIME | forward 30s | back 5m | speed 2", about: "Control what is playing in the app" },
-    Cmd { name: "open", words: &["screen"], flags: &[], usage: "open [home|live|playback|bills|messages|me]", about: "Open the app on a screen" },
+    Cmd { name: "open", words: &["screen"], flags: &[], usage: "open [map|home|live|playback|bills|messages|me]", about: "Open the app on a screen" },
     Cmd { name: "rename", words: &["camera", "name…"], flags: &[], usage: "rename <camera> <new name>", about: "Rename a camera" },
     Cmd { name: "mcp", words: &[], flags: &[], usage: "mcp", about: "Run the MCP server (started by Claude, not by hand)" },
     Cmd { name: "mcp-setup", words: &[], flags: &[], usage: "mcp-setup", about: "Add Vigil to Claude Desktop on this computer" },

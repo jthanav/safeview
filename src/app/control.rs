@@ -32,6 +32,7 @@ impl App {
             Order::State => {}
             Order::Open { screen } => {
                 self.tab = match screen {
+                    Screen::Map => Tab::Map,
                     Screen::Home => Tab::Home,
                     Screen::Live => Tab::Live,
                     Screen::Playback => Tab::Playback,
@@ -105,6 +106,7 @@ impl App {
     fn control_state(&self) -> Value {
         let cam = |id: u32| json!({ "id": id, "name": self.device(id).map(|d| d.name.clone()) });
         let screen = match self.tab {
+            Tab::Map => Screen::Map,
             Tab::Home => Screen::Home,
             Tab::Live => Screen::Live,
             Tab::Playback => Screen::Playback,
@@ -116,6 +118,9 @@ impl App {
         if self.tab == Tab::Live {
             let shown: Vec<Value> = self.windows.iter().take(self.layout).flatten().map(|id| cam(*id)).collect();
             v["live"] = json!({ "cameras": shown, "quality": if self.hd { "hd" } else { "basic" } });
+        }
+        if self.tab == Tab::Map {
+            v["map"] = json!({ "selected": self.map.selected().map(cam) });
         }
         if self.tab == Tab::Playback {
             v["playback"] = json!({

@@ -481,7 +481,7 @@ pub fn player(args: &Value) -> Answer {
 
 pub fn open(args: &Value) -> Answer {
     let name = text(args, "screen").unwrap_or_else(|| "home".into()).to_lowercase();
-    let screen: Screen = serde_json::from_value(json!(name)).map_err(|_| usage("The screen is home, live, playback, bills, messages or me."))?;
+    let screen: Screen = serde_json::from_value(json!(name)).map_err(|_| usage("The screen is map, home, live, playback, bills, messages or me."))?;
     tell(Order::Open { screen })
 }
 

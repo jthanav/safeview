@@ -1,4 +1,4 @@
-//! The window: Live, Playback, Bills, Messages, Cameras (`Tab::Home`) and Settings (`Tab::Me`).
+//! The window: Map, Live, Playback, Bills, Messages, Cameras (`Tab::Home`) and Settings (`Tab::Me`).
 use crate::model::*;
 use crate::netcam;
 use crate::scene;
@@ -20,6 +20,7 @@ mod icons;
 mod live;
 mod lock;
 mod look;
+mod map;
 mod me;
 mod messages;
 mod playback;
@@ -76,6 +77,7 @@ fn to_rgba(img: &ColorImage) -> Option<image::RgbaImage> {
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
+    Map,
     Home,
     Live,
     Playback,
@@ -85,7 +87,8 @@ enum Tab {
 }
 
 /// The menu, in the order of its number keys. Settings sits at the bottom.
-const MENU: [(Tab, &[&[(f32, f32)]], &str); 5] = [
+const MENU: [(Tab, &[&[(f32, f32)]], &str); 6] = [
+    (Tab::Map, icons::MAP, "Map"),
     (Tab::Live, icons::WALL, "Live"),
     (Tab::Playback, icons::BACK, "Playback"),
     (Tab::Bills, icons::BILL, "Bills"),
@@ -94,7 +97,7 @@ const MENU: [(Tab, &[&[(f32, f32)]], &str); 5] = [
 ];
 
 fn nav_item(ui: &mut Ui, lines: &[&[(f32, f32)]], label: &str, hint: &str, selected: bool, badge: usize) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 64.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 56.0), Sense::click());
     let p = ui.painter();
     if selected {
         p.rect_filled(rect, 14.0, PINK);
@@ -102,8 +105,8 @@ fn nav_item(ui: &mut Ui, lines: &[&[(f32, f32)]], label: &str, hint: &str, selec
         p.rect_filled(rect, 14.0, look::SOFT);
     }
     let color = if selected { ACCENT_INK } else { MUTED };
-    look::icon(p, lines, rect.center_top() + vec2(0.0, 23.0), 23.0, color);
-    p.text(rect.center_top() + vec2(0.0, 47.0), Align2::CENTER_CENTER, label, look::bold(13.0), color);
+    look::icon(p, lines, rect.center_top() + vec2(0.0, 19.0), 22.0, color);
+    p.text(rect.center_top() + vec2(0.0, 42.0), Align2::CENTER_CENTER, label, look::bold(13.0), color);
     if badge > 0 {
         let txt = if badge > 99 { "99+".to_string() } else { badge.to_string() };
         let c = rect.center_top() + vec2(17.0, 12.0);
@@ -208,6 +211,7 @@ pub struct App {
     net_tx: mpsc::Sender<netcam::NetFrame>,
     net_rx: mpsc::Receiver<netcam::NetFrame>,
     home_favorites: bool,
+    map: map::MapView,
     // live view
     wall: live::Wall,
     /// Pictures per page.
@@ -306,6 +310,7 @@ impl App {
             net_tx,
             net_rx,
             home_favorites: false,
+            map: Default::default(),
             wall: Default::default(),
             layout,
             windows: vec![None; MAX_LIVE_WINDOWS],
@@ -373,8 +378,9 @@ impl App {
             app.pb_cams[0] = Some(*first);
         }
         app.rebuild_messages(true);
-        // For checking other screens: SAFEVIEW_TAB=home|playback|bills|messages|me|lock
+        // For checking other screens: SAFEVIEW_TAB=map|home|playback|bills|messages|me|lock
         app.tab = match std::env::var("SAFEVIEW_TAB").as_deref() {
+            Ok("map") => Tab::Map,
             Ok("home") => Tab::Home,
             Ok("playback") => Tab::Playback,
             Ok("bills") => Tab::Bills,
@@ -389,6 +395,7 @@ impl App {
             }
             _ => Tab::Live,
         };
+        app.load_map();
         app
     }
 
@@ -615,9 +622,14 @@ impl App {
                 n.stop.store(true, Ordering::Relaxed);
             }
         }
-        // Cameras on screen in Live play video; the rest send a still picture now and then.
+        // Cameras on screen in Live, and the one picked on the map, play video; the rest send a still picture now and then.
         // The grid always uses the small stream, only the camera shown large may use the full one.
-        let on_screen: Vec<u32> = if self.tab == Tab::Live && !self.lock.locked { self.windows.iter().flatten().copied().collect() } else { Vec::new() };
+        let on_screen: Vec<u32> = match self.tab {
+            _ if self.lock.locked => Vec::new(),
+            Tab::Live => self.windows.iter().flatten().copied().collect(),
+            Tab::Map => self.map.selected().into_iter().collect(),
+            _ => Vec::new(),
+        };
         let now = self.now;
         self.video_starts.retain(|t| (0.0..1.0).contains(&(now - t)));
         for (id, n) in &self.netcams {
@@ -815,7 +827,7 @@ impl App {
             });
         // Number keys switch screens, unless something is being typed or a window is open.
         if self.add.is_none() && self.dev_form.is_none() && !ctx.wants_keyboard_input() {
-            const KEYS: [egui::Key; 5] = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5];
+            const KEYS: [egui::Key; 6] = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6];
             for (key, (tab, ..)) in KEYS.iter().zip(MENU) {
                 if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(*key)) {
                     self.tab = tab;
@@ -905,7 +917,10 @@ impl App {
             _ => {}
         }
         let back = if self.tab == Tab::Live { look::NIGHT } else { BG };
-        egui::CentralPanel::default().frame(Frame::default().fill(back).inner_margin(18.0)).show(ctx, |ui| match self.tab {
+        // The map fills the window up to its edges.
+        let margin = if self.tab == Tab::Map { 0.0 } else { 18.0 };
+        egui::CentralPanel::default().frame(Frame::default().fill(back).inner_margin(margin)).show(ctx, |ui| match self.tab {
+            Tab::Map => self.ui_map(ui),
             Tab::Home => self.ui_home(ui),
             Tab::Live => self.ui_live(ui),
             Tab::Playback => self.ui_playback(ui),
