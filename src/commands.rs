@@ -334,7 +334,7 @@ pub fn bill_list(args: &Value) -> Answer {
 
 /// Cancelled bills, returns and large discounts, with the camera and the time to look at.
 pub fn check_list(args: &Value) -> Answer {
-    let s = saved();
+    let s = saved()?;
     let day = day_of(args)?;
     let list = bills::fetch_checks(&s.ccos, &day)?;
     let camera = cashier_camera(&s).map(|d| d.name.clone());
@@ -375,7 +375,7 @@ fn load_json(s: &Saved, l: &Load) -> Value {
 
 /// Load bills of a day, or those of one bill number from any day.
 pub fn load_list(args: &Value) -> Answer {
-    let s = saved();
+    let s = saved()?;
     let search = text(args, "search").unwrap_or_default();
     if bills::is_doc_no(&search) && text(args, "date").is_none() {
         let rows: Vec<Value> = bills::find_loads(&s.ccos, &search)?.iter().map(|l| load_json(&s, l)).collect();
