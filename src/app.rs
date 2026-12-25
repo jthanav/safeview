@@ -17,6 +17,7 @@ mod dialogs;
 mod home;
 mod icons;
 mod live;
+mod lock;
 mod look;
 mod me;
 mod messages;
@@ -270,6 +271,7 @@ pub struct App {
     job_rx: mpsc::Receiver<String>,
     dirty: bool,
     last_save: f64,
+    lock: lock::LockState,
 }
 
 impl App {
@@ -351,9 +353,14 @@ impl App {
             album_loaded: false,
             job_tx,
             job_rx,
-            dirty: false,
+            // The first save encrypts passwords that an older version left readable in state.json.
+            dirty: true,
             last_save: now,
+            lock: Default::default(),
         };
+        if app.screenshot.is_none() {
+            app.lock = lock::LockState::at_start(now);
+        }
         app.set_month_from(now);
         let cams = app.camera_ids();
         app.show_in_live(&cams);
@@ -361,7 +368,7 @@ impl App {
             app.pb_cams[0] = Some(*first);
         }
         app.rebuild_messages(true);
-        // For checking other screens: SAFEVIEW_TAB=home|playback|bills|messages|me
+        // For checking other screens: SAFEVIEW_TAB=home|playback|bills|messages|me|lock
         app.tab = match std::env::var("SAFEVIEW_TAB").as_deref() {
             Ok("home") => Tab::Home,
             Ok("playback") => Tab::Playback,
@@ -371,6 +378,10 @@ impl App {
                 Tab::Messages
             }
             Ok("me") => Tab::Me,
+            Ok("lock") if app.screenshot.is_some() => {
+                app.lock.locked = true;
+                Tab::Live
+            }
             _ => Tab::Live,
         };
         app
@@ -601,7 +612,7 @@ impl App {
         }
         // Cameras on screen in Live play video; the rest send a still picture now and then.
         // The grid always uses the small stream, only the camera shown large may use the full one.
-        let on_screen: Vec<u32> = if self.tab == Tab::Live { self.windows.iter().flatten().copied().collect() } else { Vec::new() };
+        let on_screen: Vec<u32> = if self.tab == Tab::Live && !self.lock.locked { self.windows.iter().flatten().copied().collect() } else { Vec::new() };
         let now = self.now;
         self.video_starts.retain(|t| (0.0..1.0).contains(&(now - t)));
         for (id, n) in &self.netcams {
@@ -792,6 +803,9 @@ impl App {
                     if nav_item(ui, icons::GEAR, "Settings", "Settings", self.tab == Tab::Me, 0) {
                         self.tab = Tab::Me;
                     }
+                    if self.lock.enabled {
+                        self.ui_lock_now(ui);
+                    }
                 });
             });
         // Number keys switch screens, unless something is being typed or a window is open.
@@ -876,9 +890,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_state(ctx);
+impl App {
+    fn ui_unlocked(&mut self, ctx: &egui::Context) {
         self.ui_overlays(ctx);
         self.ui_nav(ctx);
         match self.tab {
@@ -896,6 +909,18 @@ impl eframe::App for App {
             Tab::Me => self.ui_me(ui, ctx),
         });
         self.ui_dialogs(ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_state(ctx);
+        self.update_lock(ctx);
+        if self.lock.locked {
+            self.ui_lock(ctx);
+        } else {
+            self.ui_unlocked(ctx);
+        }
         self.handle_screenshot(ctx);
         if self.screenshot.is_some() {
             ctx.request_repaint();
