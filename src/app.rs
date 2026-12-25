@@ -17,6 +17,7 @@ mod control;
 mod dialogs;
 mod home;
 mod live;
+mod lock;
 mod me;
 mod messages;
 mod playback;
@@ -258,6 +259,7 @@ pub struct App {
     last_save: f64,
     /// Orders from the `vigil` command line and MCP server.
     control: Option<crate::control::Server>,
+    lock: lock::LockState,
 }
 
 impl App {
@@ -346,12 +348,15 @@ impl App {
             album_loaded: false,
             job_tx,
             job_rx,
-            dirty: false,
+            // The first save encrypts passwords that an older version left readable in state.json.
+            dirty: true,
             last_save: now,
             control: None,
+            lock: Default::default(),
         };
         if app.screenshot.is_none() {
             app.control = crate::control::Server::start(cc.egui_ctx.clone()).ok();
+            app.lock = lock::LockState::at_start(now);
         }
         app.set_month_from(now);
         let cams = app.camera_ids();
@@ -360,7 +365,7 @@ impl App {
             app.pb_cams[0] = Some(*first);
         }
         app.rebuild_messages(true);
-        // For checking other screens: SAFEVIEW_TAB=live|playback|messages|me
+        // For checking other screens: SAFEVIEW_TAB=live|playback|messages|me|lock
         app.tab = match std::env::var("SAFEVIEW_TAB").as_deref() {
             Ok("live") => Tab::Live,
             Ok("playback") => Tab::Playback,
@@ -370,6 +375,10 @@ impl App {
                 Tab::Messages
             }
             Ok("me") => Tab::Me,
+            Ok("lock") if app.screenshot.is_some() => {
+                app.lock.locked = true;
+                Tab::Home
+            }
             _ => Tab::Home,
         };
         app
@@ -801,6 +810,7 @@ impl App {
                     }
                 }
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    self.ui_lock_now(ui);
                     if self.hub_id().is_some() {
                         let (c, t) = match (self.alarm_zone.is_some(), self.saved.hub.mode) {
                             (true, _) => (ACCENT, "Alarm!"),
@@ -890,10 +900,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.update_state(ctx);
-        self.handle_control(ctx);
+impl App {
+    fn ui_unlocked(&mut self, ctx: &egui::Context) {
         self.ui_overlays(ctx);
         self.ui_nav(ctx);
         match self.tab {
@@ -911,6 +919,19 @@ impl eframe::App for App {
             Tab::Me => self.ui_me(ui, ctx),
         });
         self.ui_dialogs(ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_state(ctx);
+        self.update_lock(ctx);
+        self.handle_control(ctx);
+        if self.lock.locked {
+            self.ui_lock(ctx);
+        } else {
+            self.ui_unlocked(ctx);
+        }
         self.handle_screenshot(ctx);
         if self.screenshot.is_some() {
             ctx.request_repaint();

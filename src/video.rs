@@ -75,7 +75,7 @@ fn enc(s: &str) -> String {
 /// Hikvision live stream: channel 1 → 101 (main) / 102 (sub).
 pub fn live_url(host: &str, user: &str, pass: &str, channel: u32, hd: bool) -> String {
     let stream = if hd { 1 } else { 2 };
-    let auth = if user.is_empty() { String::new() } else { format!("{}:{}@", enc(user), enc(pass)) };
+    let auth = if user.is_empty() || crate::vault::is_sealed(pass) { String::new() } else { format!("{}:{}@", enc(user), enc(pass)) };
     format!("rtsp://{auth}{}:{RTSP_PORT}/Streaming/Channels/{channel}0{stream}", bare_host(host))
 }
 
@@ -211,7 +211,7 @@ pub fn playback_url(host: &str, user: &str, pass: &str, channel: u32, start_lsec
     let t = chrono::DateTime::from_timestamp(start_lsec, 0)
         .map(|d| d.naive_utc().format("%Y%m%dT%H%M%SZ").to_string())
         .unwrap_or_default();
-    let auth = if user.is_empty() { String::new() } else { format!("{}:{}@", enc(user), enc(pass)) };
+    let auth = if user.is_empty() || crate::vault::is_sealed(pass) { String::new() } else { format!("{}:{}@", enc(user), enc(pass)) };
     format!("rtsp://{auth}{}:{RTSP_PORT}/Streaming/tracks/{channel}01?starttime={t}", bare_host(host))
 }
 

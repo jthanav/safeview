@@ -289,7 +289,12 @@ impl App {
                         d.notify = f.notify;
                         d.favorite = f.favorite;
                         if let (Some((host, user, pass, _, path)), Some(Ok(channel))) = (&f.net, ch) {
-                            d.kind = DeviceKind::NetCamera { host: host.trim().into(), user: user.clone(), password: pass.clone(), channel, path: path.clone() };
+                            // An unreadable password shows as empty; keep it unless a new one was typed.
+                            let password = match &d.kind {
+                                DeviceKind::NetCamera { password, .. } if pass.is_empty() && crate::vault::is_sealed(password) => password.clone(),
+                                _ => pass.clone(),
+                            };
+                            d.kind = DeviceKind::NetCamera { host: host.trim().into(), user: user.clone(), password, channel, path: path.clone() };
                         }
                         self.dirty = true;
                         close = true;

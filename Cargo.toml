@@ -25,9 +25,16 @@ ureq = "2"
 md-5 = "0.10"
 base64 = "0.22"
 getrandom = "0.2"
+chacha20poly1305 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"
+keyring = { version = "3.6", default-features = false, features = ["apple-native"] }
 
 [profile.dev]
 opt-level = 1

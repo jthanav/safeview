@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 const ANSWER_WAIT: Duration = Duration::from_secs(8);
 const LAUNCH_WAIT: Duration = Duration::from_secs(20);
+/// The app's answer to every order while it waits for the lock code.
+pub const LOCKED: &str = "Vigil is locked. Open the app and type the lock code first.";
 const MAX_LINE: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]

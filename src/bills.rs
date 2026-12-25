@@ -188,6 +188,9 @@ fn get<T: DeserializeOwned>(c: &CcosSettings, what: &str, params: &[(&str, &str)
     if c.token.trim().is_empty() {
         return Err("Please enter the CC.OS key in Me › CC.OS.".into());
     }
+    if crate::vault::is_sealed(token) {
+        return Err("The saved CC.OS key could not be read. Type it in again in Me › CC.OS.".into());
+    }
     let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(6)).timeout(Duration::from_secs(20)).build();
     let r = agent.get(&list_url(&c.url, what, params)).set("Authorization", &format!("Bearer {}", c.token.trim())).call();
     let text = match r {

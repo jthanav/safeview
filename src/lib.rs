@@ -8,4 +8,5 @@ pub mod mcp;
 pub mod model;
 pub mod netcam;
 pub mod scene;
+pub mod vault;
 pub mod video;

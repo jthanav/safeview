@@ -19,3 +19,10 @@ BMAD docs อยู่ใน repo `jthanav/cc-pos` → `docs/bmad/safeview/`
 ```
 cargo run --release
 ```
+
+## รหัสผ่านและการล็อกแอป
+- รหัสผ่านกล้องและกุญแจ CC.OS ใน `state.json` ถูกเข้ารหัส กุญแจถอดรหัสอยู่ใน Windows Credential Manager หรือ macOS Keychain (รายการชื่อ `Vigil`)
+- เปิดแอปรุ่นนี้ครั้งแรก รหัสเดิมที่ยังไม่เข้ารหัสจะถูกเข้ารหัสให้เอง
+- Mac จะถามขอใช้ Keychain อีกครั้งหลังอัปเดตแอป ให้กด Always Allow
+- ตั้งรหัสล็อกแอปที่ Me › App lock and passwords · ถ้าลืมรหัส ต้องลบรหัสผ่านกล้องแล้วใส่ใหม่
+- โค้ดอยู่ใน `src/vault.rs` และ `src/app/lock.rs` · บน Linux (ใช้พัฒนาเท่านั้น) กุญแจอยู่ในไฟล์ `vault.json`
