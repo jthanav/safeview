@@ -1,6 +1,6 @@
 //! Devices, the alarm hub, event schedules and saved state.
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Playback speeds offered by the speed picker (see MECHANICS.md).
@@ -15,39 +15,37 @@ pub const SPEEDS: [(f64, &str); 7] = [
 ];
 pub const DEFAULT_SPEED: usize = 3;
 
-/// Window divisions for live view.
-pub const LAYOUTS: [usize; 5] = [1, 4, 9, 12, 16];
-pub const MAX_LIVE_WINDOWS: usize = 16;
+/// Pictures per page on the camera wall.
+pub const LAYOUTS: [usize; 4] = [4, 9, 16, 20];
+pub const DEFAULT_LAYOUT: usize = 9;
+pub const MAX_LIVE_WINDOWS: usize = 20;
 pub const MAX_PLAYBACK_WINDOWS: usize = 4;
 /// Event messages are kept this many days.
 pub const MESSAGE_DAYS: i64 = 7;
 /// Demo cameras keep recordings this many days.
 pub const RECORDING_DAYS: i64 = 30;
 
-/// Smallest window division that fits `n` cameras, capped at `max`.
-pub fn layout_for(n: usize, max: usize) -> usize {
-    let l = if n <= 1 {
-        1
-    } else if n <= 4 {
-        4
-    } else if n <= 9 {
-        9
-    } else if n <= 12 {
-        12
-    } else {
-        16
+/// Rows and columns for `shown` pictures out of `per` on a page. A page that is not
+/// the only one keeps its full grid, so pictures don't change size when turning pages.
+pub fn wall_grid(per: usize, shown: usize, pages: usize) -> (usize, usize) {
+    let full = match per {
+        4 => 2,
+        9 => 3,
+        16 => 4,
+        _ => 5,
     };
-    l.min(max)
+    if pages > 1 {
+        return (per.div_ceil(full), full);
+    }
+    let cols = (1..=full).find(|c| c * c >= shown).unwrap_or(full);
+    (shown.div_ceil(cols).max(1), cols)
 }
 
-/// Rows and columns of a window division.
+/// Rows and columns of a playback window division.
 pub fn grid_dims(layout: usize) -> (usize, usize) {
     match layout {
         1 => (1, 1),
-        4 => (2, 2),
-        9 => (3, 3),
-        12 => (3, 4),
-        _ => (4, 4),
+        _ => (2, 2),
     }
 }
 
@@ -362,9 +360,16 @@ pub struct Settings {
     pub notifications: bool,
     pub silenced: bool,
     pub default_hd: bool,
+    /// Pictures per page on the camera wall.
+    #[serde(default = "default_layout")]
+    pub wall_per_page: usize,
     /// Minutes without use before the app locks itself; 0 = never.
     #[serde(default)]
     pub lock_after_mins: u32,
+}
+
+fn default_layout() -> usize {
+    DEFAULT_LAYOUT
 }
 
 impl Default for Settings {
@@ -374,6 +379,7 @@ impl Default for Settings {
             notifications: true,
             silenced: false,
             default_hd: true,
+            wall_per_page: DEFAULT_LAYOUT,
             lock_after_mins: 0,
         }
     }
@@ -392,6 +398,17 @@ pub struct Saved {
     pub settings: Settings,
     #[serde(default)]
     pub ccos: CcosSettings,
+    /// Where each camera is, by device id.
+    #[serde(default)]
+    pub places: HashMap<u32, Place>,
+}
+
+/// Where a camera is in the shop.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Debug)]
+#[serde(default)]
+pub struct Place {
+    /// Part of the shop, e.g. "Inside shop"; empty = not set.
+    pub zone: String,
 }
 
 /// Where to read bills (CC.OS) and which camera films the cashier.
@@ -440,6 +457,22 @@ pub fn demo_devices() -> Vec<Device> {
 }
 
 impl Saved {
+    pub fn zone(&self, id: u32) -> &str {
+        self.places.get(&id).map_or("", |p| p.zone.as_str())
+    }
+
+    /// Zones in use, in the order of the camera list.
+    pub fn zones(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for d in self.devices.iter().filter(|d| d.is_camera()) {
+            let z = self.zone(d.id);
+            if !z.is_empty() && !out.iter().any(|o| o == z) {
+                out.push(z.to_string());
+            }
+        }
+        out
+    }
+
     pub fn fresh(now: i64) -> Self {
         Saved {
             devices: demo_devices(),
@@ -453,6 +486,7 @@ impl Saved {
             cleared_before: 0,
             settings: Settings::default(),
             ccos: CcosSettings::default(),
+            places: HashMap::new(),
         }
     }
 }
@@ -534,4 +568,36 @@ pub fn build_messages(s: &Saved, now: i64) -> Vec<Msg> {
     }
     out.sort_by(|a, b| b.at.cmp(&a.at).then(b.id.cmp(&a.id)));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wall_grid_fits_the_pictures() {
+        assert_eq!(wall_grid(9, 5, 1), (2, 3));
+        assert_eq!(wall_grid(9, 1, 1), (1, 1));
+        assert_eq!(wall_grid(20, 20, 1), (4, 5));
+        // The last page of several keeps the size of the others.
+        assert_eq!(wall_grid(9, 2, 4), (3, 3));
+        assert_eq!(wall_grid(20, 13, 2), (4, 5));
+        for per in LAYOUTS {
+            for n in 0..=per {
+                let (r, c) = wall_grid(per, n, 1);
+                assert!(r * c >= n, "{per} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn opens_a_file_saved_by_an_older_version() {
+        let mut v = serde_json::to_value(Saved::fresh(0)).unwrap();
+        v.as_object_mut().unwrap().remove("places");
+        v["settings"].as_object_mut().unwrap().remove("wall_per_page");
+        let s: Saved = serde_json::from_value(v).unwrap();
+        assert_eq!(s.devices.len(), 6);
+        assert_eq!(s.settings.wall_per_page, DEFAULT_LAYOUT);
+        assert!(s.zones().is_empty());
+    }
 }

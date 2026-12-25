@@ -3,24 +3,31 @@
 use base64::Engine;
 use egui::ColorImage;
 use md5::{Digest, Md5};
-use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub const REFRESH_MS: u64 = 1000;
+/// Cameras nobody is looking at only report in, so the recorder is not asked for a picture of each one every second.
+pub const BACKGROUND_MS: u64 = 15_000;
 pub const DEFAULT_PATH: &str = "/ISAPI/Streaming/channels/{ch}01/picture";
 
 pub struct NetFrame {
     pub device_id: u32,
     pub result: Result<ColorImage, String>,
+    /// From the video stream, not a still picture.
+    pub video: bool,
 }
 
 pub struct CamConfig {
-    /// Set by the app while this camera is on screen in Live View: play video instead of stills.
+    /// Set by the app while this camera is on screen in Live: play video instead of stills.
     pub video: Arc<AtomicBool>,
     pub hd: Arc<AtomicBool>,
+    /// Time between still pictures.
+    pub still_ms: Arc<AtomicU64>,
     pub device_id: u32,
     pub host: String,
     pub user: String,
@@ -130,7 +137,7 @@ pub fn get_bytes(agent: &ureq::Agent, url: &str, user: &str, pass: &str, nc: u32
             let auth = auth_header(&challenge, user, pass, &uri, nc);
             match agent.get(url).set("Authorization", &auth).call() {
                 Ok(r) => read_body(r),
-                Err(ureq::Error::Status(401, _)) => Err("Wrong user name or password.".into()),
+                Err(ureq::Error::Status(401, _)) => Err(WRONG_PASSWORD.into()),
                 Err(ureq::Error::Status(c, _)) => Err(format!("The device answered with error {c}.")),
                 Err(e) => Err(format!("Device connection exception: {e}")),
             }
@@ -326,26 +333,94 @@ mod tests {
     }
 }
 
+const WRONG_PASSWORD: &str = "Wrong user name or password.";
+
+/// Recorders lock an account after a few wrong passwords, and every camera of a recorder
+/// signs in with the same one. So one camera tries first while the others wait, and after
+/// a refusal nobody tries again until `try_sign_in_again` (or a changed password).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum SignIn {
+    Trying,
+    Accepted,
+    Refused,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Turn {
+    Go,
+    Wait,
+    Refused,
+}
+
+#[derive(Default)]
+struct Gate(HashMap<String, SignIn>);
+
+impl Gate {
+    fn ask(&mut self, account: &str) -> Turn {
+        match self.0.get(account) {
+            None => {
+                self.0.insert(account.into(), SignIn::Trying);
+                Turn::Go
+            }
+            Some(SignIn::Accepted) => Turn::Go,
+            Some(SignIn::Trying) => Turn::Wait,
+            Some(SignIn::Refused) => Turn::Refused,
+        }
+    }
+
+    fn tell<T>(&mut self, account: &str, result: &Result<T, String>) {
+        match result {
+            Err(e) if e == WRONG_PASSWORD => self.0.insert(account.into(), SignIn::Refused),
+            // No answer says nothing about the password: let the next camera try.
+            Err(e) if e.starts_with("Device connection") => self.0.remove(account),
+            _ => self.0.insert(account.into(), SignIn::Accepted),
+        };
+    }
+}
+
+fn gate() -> std::sync::MutexGuard<'static, Gate> {
+    static GATE: OnceLock<Mutex<Gate>> = OnceLock::new();
+    GATE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The person asked to try a refused password once more.
+pub fn try_sign_in_again() {
+    gate().0.retain(|_, s| *s != SignIn::Refused);
+}
+
 /// Starts a background loop; set `stop` to end it.
-/// On screen + ffmpeg present → RTSP video at ~15 fps; otherwise a still picture each second.
+/// On screen + ffmpeg present → RTSP video at ~15 fps; otherwise a still picture every `still_ms`.
 pub fn spawn(cfg: CamConfig, tx: Sender<NetFrame>, stop: Arc<AtomicBool>) {
     std::thread::spawn(move || {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(3))
             .timeout(Duration::from_secs(6))
             .build();
+        let account = format!("{}|{}|{}", cfg.host, cfg.user, cfg.password);
+        let id = cfg.device_id;
         let mut nc = 1u32;
+        let mut signed_in = false;
+        let mut told_refused = false;
         // After the video fails, use stills for a while before trying video again.
         let mut video_retry_at = std::time::Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            let want_video = cfg.video.load(Ordering::Relaxed) && std::time::Instant::now() >= video_retry_at;
+            let turn = gate().ask(&account);
+            if turn != Turn::Go {
+                if turn == Turn::Refused && !told_refused {
+                    told_refused = true;
+                    let _ = tx.send(NetFrame { device_id: id, result: Err(WRONG_PASSWORD.into()), video: false });
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            told_refused = false;
+            let want_video = signed_in && cfg.video.load(Ordering::Relaxed) && std::time::Instant::now() >= video_retry_at;
             if let (true, Some(ff)) = (want_video, crate::video::ffmpeg_path()) {
                 let hd = cfg.hd.load(Ordering::Relaxed);
                 let url = crate::video::live_url(&cfg.host, &cfg.user, &cfg.password, cfg.channel, hd);
                 let (stop2, video2, hd2) = (stop.clone(), cfg.video.clone(), cfg.hd.clone());
                 let keep = move || !stop2.load(Ordering::Relaxed) && video2.load(Ordering::Relaxed) && hd2.load(Ordering::Relaxed) == hd;
-                let id = cfg.device_id;
-                let r = crate::video::play(&ff, &url, hd, keep, |img| tx.send(NetFrame { device_id: id, result: Ok(img) }).is_ok());
+                let r = crate::video::play(&ff, &url, hd, keep, |img| tx.send(NetFrame { device_id: id, result: Ok(img), video: true }).is_ok());
                 match r {
                     Ok(_) => continue,
                     Err(_) => {
@@ -355,21 +430,51 @@ pub fn spawn(cfg: CamConfig, tx: Sender<NetFrame>, stop: Arc<AtomicBool>) {
                 }
             }
             let result = fetch_once(&agent, &cfg, nc);
+            gate().tell(&account, &result);
             nc = nc.wrapping_add(1);
             let failed = result.is_err();
-            if tx.send(NetFrame { device_id: cfg.device_id, result }).is_err() {
+            signed_in = !failed;
+            if tx.send(NetFrame { device_id: id, result, video: false }).is_err() {
                 break;
             }
-            let wait = if failed { REFRESH_MS * 3 } else { REFRESH_MS };
-            let mut waited = 0;
-            while waited < wait && !stop.load(Ordering::Relaxed) {
+            let began = std::time::Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                // Read each time: the wait gets shorter when the camera comes into view.
+                let still = cfg.still_ms.load(Ordering::Relaxed);
+                if began.elapsed() >= Duration::from_millis(if failed { still * 3 } else { still }) {
+                    break;
+                }
                 // Switch to video as soon as the camera is put on screen.
                 if cfg.video.load(Ordering::Relaxed) && std::time::Instant::now() >= video_retry_at && !failed {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(100));
-                waited += 100;
             }
         }
     });
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::*;
+
+    #[test]
+    fn a_wrong_password_is_tried_once_for_all_cameras() {
+        let mut g = Gate::default();
+        assert_eq!(g.ask("nvr"), Turn::Go);
+        assert_eq!(g.ask("nvr"), Turn::Wait);
+        g.tell::<()>("nvr", &Err(WRONG_PASSWORD.into()));
+        assert_eq!(g.ask("nvr"), Turn::Refused);
+        assert_eq!(g.ask("other nvr"), Turn::Go);
+    }
+
+    #[test]
+    fn no_answer_lets_the_next_camera_try() {
+        let mut g = Gate::default();
+        g.ask("nvr");
+        g.tell::<()>("nvr", &Err("Device connection exception: timed out".into()));
+        assert_eq!(g.ask("nvr"), Turn::Go);
+        g.tell("nvr", &Ok(()));
+        assert_eq!((g.ask("nvr"), g.ask("nvr")), (Turn::Go, Turn::Go));
+    }
 }
