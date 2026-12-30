@@ -1,7 +1,7 @@
 //! Devices, the alarm hub, event schedules and saved state.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Playback speeds offered by the speed picker (see MECHANICS.md).
 pub const SPEEDS: [(f64, &str); 7] = [
@@ -546,25 +546,90 @@ pub fn album_dir() -> PathBuf {
     data_dir().join("Album")
 }
 
+const STATE: &str = "state.json";
+/// The same as state.json, for when that file is damaged.
+const BACKUP: &str = "state.backup.json";
+
+/// The saved state, and what the person has to know about it.
+pub struct Opened {
+    pub saved: Saved,
+    pub note: Option<String>,
+    /// False when the file is there but could not be read: writing would destroy it.
+    pub may_save: bool,
+}
+
+enum Trouble {
+    /// The disk or another program is in the way; the file itself may be fine.
+    Unreadable(String),
+    Damaged,
+}
+
+/// None = there is no such file.
+fn read_state(path: &Path) -> Result<Option<Saved>, Trouble> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|_| Trouble::Damaged),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Trouble::Unreadable(e.to_string())),
+    }
+}
+
+/// `keep_damaged` moves a damaged file aside, so that saving does not destroy what is left of it.
+fn open_state(dir: &Path, now: i64, keep_damaged: bool) -> Opened {
+    let path = dir.join(STATE);
+    let trouble = match read_state(&path) {
+        Ok(s) => return Opened { saved: s.unwrap_or_else(|| Saved::fresh(now)), note: None, may_save: true },
+        Err(t) => t,
+    };
+    let backup = read_state(&dir.join(BACKUP)).ok().flatten();
+    let have = if backup.is_some() { "The cameras and settings come from the backup copy" } else { "There is no backup copy, so Vigil starts empty" };
+    let (note, may_save) = match trouble {
+        Trouble::Unreadable(e) => (format!("The settings file could not be read ({e}). {have}, and changes are not saved. Close Vigil and open it again."), false),
+        Trouble::Damaged => {
+            let name = format!("state.damaged-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+            let moved = keep_damaged && std::fs::rename(&path, dir.join(&name)).is_ok();
+            let end = if moved { format!("The damaged file was kept as {name}.") } else { "Changes are not saved.".into() };
+            (format!("The settings file was damaged. {have}. {end}"), moved)
+        }
+    };
+    Opened { saved: backup.unwrap_or_else(|| Saved::fresh(now)), note: Some(note), may_save }
+}
+
+/// For the app, which goes on to write the file.
+pub fn open_saved(now: i64) -> Opened {
+    let mut o = open_state(&data_dir(), now, true);
+    crate::vault::open_secrets(&mut o.saved);
+    o
+}
+
+/// Only reads.
 pub fn load_saved(now: i64) -> Saved {
-    let path = data_dir().join("state.json");
-    let mut s = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| Saved::fresh(now));
+    let mut s = open_state(&data_dir(), now, false).saved;
     crate::vault::open_secrets(&mut s);
     s
 }
 
-pub fn store_saved(s: &Saved) {
-    let dir = data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(text) = serde_json::to_string_pretty(&crate::vault::sealed_copy(s)) {
-        let tmp = dir.join("state.json.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(tmp, dir.join("state.json"));
-        }
-    }
+/// The file only gets its name once it is whole and on the disk, so a power cut leaves the old one.
+fn write_whole(path: &Path, text: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(text)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, path)
+}
+
+fn write_state(dir: &Path, text: &[u8]) -> Result<(), String> {
+    std::fs::create_dir_all(dir).and_then(|_| write_whole(&dir.join(STATE), text)).map_err(|e| e.to_string())?;
+    // Without a backup the state is still saved.
+    let _ = write_whole(&dir.join(BACKUP), text);
+    Ok(())
+}
+
+pub fn store_saved(s: &Saved) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&crate::vault::sealed_copy(s)).map_err(|e| e.to_string())?;
+    write_state(&data_dir(), text.as_bytes())
 }
 
 /// Build the message list: demo camera events from the last days up to `now`,
@@ -651,6 +716,62 @@ mod tests {
         s.places.get_mut(&1).unwrap().pin.as_mut().unwrap().x = 99.0;
         assert_eq!(s.place_from_plan(&plans), 0);
         assert_eq!(s.pin(1).unwrap().x, 99.0);
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vigil-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn named(name: &str) -> Vec<u8> {
+        let mut s = Saved::fresh(0);
+        s.devices[0].name = name.into();
+        serde_json::to_vec(&s).unwrap()
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_and_the_backup_used() {
+        let d = test_dir("damaged");
+        write_state(&d, &named("Shop door")).unwrap();
+        let whole = std::fs::read(d.join(STATE)).unwrap();
+        std::fs::write(d.join(STATE), &whole[..whole.len() / 2]).unwrap();
+        // Reading only, as the command line does, changes nothing.
+        let o = open_state(&d, 0, false);
+        assert_eq!((o.saved.devices[0].name.as_str(), o.may_save), ("Shop door", false));
+        assert!(d.join(STATE).exists());
+
+        let o = open_state(&d, 0, true);
+        assert_eq!((o.saved.devices[0].name.as_str(), o.may_save), ("Shop door", true));
+        assert!(o.note.unwrap().contains("damaged"));
+        let kept = std::fs::read_dir(&d).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("state.damaged-")).expect("kept");
+        assert_eq!(std::fs::read(kept.path()).unwrap(), &whole[..whole.len() / 2]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_written_over() {
+        let d = test_dir("unreadable");
+        // A folder in its place: there, but not readable as a file.
+        std::fs::create_dir(d.join(STATE)).unwrap();
+        let o = open_state(&d, 0, true);
+        assert!(!o.may_save && o.note.is_some());
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn the_first_start_and_saving() {
+        let d = test_dir("first");
+        let o = open_state(&d.join("new"), 0, true);
+        assert!(o.may_save && o.note.is_none());
+        write_state(&d.join("new"), &named("A")).unwrap();
+        write_state(&d.join("new"), &named("B")).unwrap();
+        assert_eq!(open_state(&d.join("new"), 0, true).saved.devices[0].name, "B");
+        // A file where the folder should be: the failure is reported.
+        std::fs::write(d.join("file"), "x").unwrap();
+        assert!(write_state(&d.join("file"), b"{}").is_err());
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

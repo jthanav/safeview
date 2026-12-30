@@ -261,8 +261,7 @@ pub fn snapshot(args: &Value) -> Result<Picture, Fail> {
     let when = at.unwrap_or_else(now);
     let jpeg = match (&d.kind, at) {
         (DeviceKind::NetCamera { host, user, password, channel, path }, None) => {
-            let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).timeout(Duration::from_secs(10)).build();
-            let b = netcam::get_bytes(&agent, &netcam::snapshot_url(host, path, *channel), user, password, 1)?;
+            let b = netcam::Session::new(Duration::from_secs(4), Duration::from_secs(10), user, password).get(&netcam::snapshot_url(host, path, *channel))?;
             image::guess_format(&b).map_err(|_| Fail::from("The camera did not send a picture.".to_string()))?;
             b
         }
@@ -551,7 +550,7 @@ pub fn player(args: &Value) -> Answer {
 
 pub fn open(args: &Value) -> Answer {
     let name = text(args, "screen").unwrap_or_else(|| "home".into()).to_lowercase();
-    let screen: Screen = serde_json::from_value(json!(name)).map_err(|_| usage("The screen is map, home, live, playback, bills, messages or me."))?;
+    let screen: Screen = serde_json::from_value(json!(name)).map_err(|_| usage("The screen is map, live, playback, bills, messages, cameras or settings."))?;
     tell(Order::Open { screen })
 }
 
@@ -627,6 +626,13 @@ mod tests {
         assert_eq!(pick_bill(vec![b("1CS-12")], "12", "d").unwrap().id, "1CS-12");
         assert_eq!(pick_bill(vec![b("1CS-1"), b("1CS-2")], "1CS", "d").unwrap_err().code, CODE_USAGE);
         assert_eq!(pick_bill(vec![], "1CS", "d").unwrap_err().code, CODE_NO_DATA);
+    }
+
+    #[test]
+    fn screens_go_by_their_menu_names_too() {
+        let screen = |n: &str| serde_json::from_value::<Screen>(json!(n)).ok();
+        assert_eq!((screen("settings"), screen("me")), (Some(Screen::Me), Some(Screen::Me)));
+        assert_eq!((screen("cameras"), screen("home"), screen("x")), (Some(Screen::Home), Some(Screen::Home), None));
     }
 
     #[test]

@@ -37,6 +37,7 @@ impl App {
                 ui.selectable_value(&mut f.by_ip, true, "By IP address");
             });
             ui.separator();
+            let account = (f.host.clone(), f.user.clone(), f.pass.clone());
             egui::Grid::new("addg").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                 ui.label("Name");
                 ui.add(TextEdit::singleline(&mut f.name).hint_text("e.g. Garden"));
@@ -77,7 +78,7 @@ impl App {
                             let ctx2 = ui.ctx().clone();
                             std::thread::spawn(move || {
                                 let r = netcam::scan(&host, &user, &pass);
-                                *out.lock().unwrap() = Some(r);
+                                *crate::video::lock(&out) = Some(r);
                                 ctx2.request_repaint();
                             });
                             f.scanning = Some(slot);
@@ -97,8 +98,13 @@ impl App {
                     ui.end_row();
                 }
             });
+            if account != (f.host.clone(), f.user.clone(), f.pass.clone()) {
+                // The cameras found belong to the other address or sign-in.
+                f.found = None;
+                f.scanning = None;
+            }
             if let Some(slot) = f.scanning.clone() {
-                if let Some(r) = slot.lock().unwrap().take() {
+                if let Some(r) = crate::video::lock(&slot).take() {
                     f.scanning = None;
                     match r {
                         Ok(info) => {

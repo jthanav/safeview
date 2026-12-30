@@ -173,11 +173,9 @@ fn open_model(path: &std::path::Path) -> Result<Model, String> {
 impl App {
     /// Opens the map imported earlier, or a map file the app was started with.
     pub(super) fn load_map(&mut self) {
-        let given = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.extension().is_some_and(|e| e == "vigilmap"));
         // Behind the lock screen nothing may change.
-        if let Some(path) = given.filter(|_| !self.lock.locked) {
-            self.tab = Tab::Map;
-            self.import_map(&path);
+        if let Some(path) = map_argument().filter(|_| !self.lock.locked) {
+            self.open_map_file(&path);
             if self.map.imported {
                 return;
             }
@@ -189,6 +187,11 @@ impl App {
             Ok(m) => self.use_model(m),
             Err(e) => self.toast(e, BAD),
         }
+    }
+
+    pub(super) fn open_map_file(&mut self, path: &std::path::Path) {
+        self.tab = Tab::Map;
+        self.import_map(path);
     }
 
     fn use_model(&mut self, m: Model) {

@@ -63,6 +63,11 @@ impl LockState {
         Err("Wrong code.".into())
     }
 
+    pub(super) fn clock_went_back(&mut self, by: f64) {
+        self.last_input -= by;
+        self.wait_until -= by;
+    }
+
     fn lock(&mut self) {
         self.locked = true;
         self.code.clear();
@@ -142,7 +147,7 @@ impl App {
                 if ui.add(primary("Erase passwords and remove the lock")).clicked() {
                     match vault::reset(&mut self.saved) {
                         Ok(()) => {
-                            store_saved(&self.saved);
+                            self.save_state();
                             self.bills = Default::default();
                             self.lock = LockState { last_input: self.now, ..Default::default() };
                         }

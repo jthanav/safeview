@@ -55,6 +55,35 @@ fn logo_picture() -> ColorImage {
     ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
 }
 
+/// The map file the app was started with, if any.
+pub fn map_argument() -> Option<PathBuf> {
+    std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.extension().is_some_and(|e| e == "vigilmap"))
+}
+
+/// A file name that is not taken yet: two captures in one second must not replace each other.
+fn free_name(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
+    (1..)
+        .map(|n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") }))
+        .find(|p| !p.exists() && !p.with_extension(format!("{ext}.part")).exists())
+        .expect("some number is free")
+}
+
+/// Writes under another name first, so that a half-written file never looks finished.
+fn write_file(path: &std::path::Path, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>) -> Result<(), String> {
+    let part = path.with_extension(format!("{}.part", path.extension().unwrap_or_default().to_string_lossy()));
+    let done = (|| {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&part).map_err(|e| e.to_string())?);
+        write(&mut f)?;
+        std::io::Write::flush(&mut f).map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(&part, path).map_err(|e| e.to_string())
+    })();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
+}
+
 fn full_uv() -> Rect {
     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
 }
@@ -123,11 +152,36 @@ struct Toast {
     until: f64,
 }
 
+/// Frames go to the encoder as they come: a minute of them in memory would be over 1 GB.
 struct Recording {
     device_id: u32,
-    frames: Vec<ColorImage>,
+    to_encoder: mpsc::SyncSender<Arc<ColorImage>>,
+    frames: u32,
     started: f64,
     last: f64,
+}
+
+/// Frames that may wait for a slow computer.
+const RECORD_QUEUE: usize = 25;
+
+fn encode_recording(path: &std::path::Path, frames: mpsc::Receiver<Arc<ColorImage>>) -> Result<(), String> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    write_file(path, |file| {
+        let mut enc = GifEncoder::new_with_speed(file, 10);
+        enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
+        let delay = image::Delay::from_numer_denom_ms((1000.0 / RECORD_FPS) as u32, 1);
+        let mut size = None;
+        for f in frames {
+            let mut buf = to_rgba(&f).ok_or("bad frame")?;
+            // The size changes when the picture quality is switched while recording.
+            let (w, h) = *size.get_or_insert(buf.dimensions());
+            if buf.dimensions() != (w, h) {
+                buf = image::imageops::resize(&buf, w, h, image::imageops::FilterType::Triangle);
+            }
+            enc.encode_frame(image::Frame::from_parts(buf, 0, 0, delay)).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Default)]
@@ -175,16 +229,6 @@ struct DevForm {
     error: String,
 }
 
-struct PbNet {
-    dev: u32,
-    hd: bool,
-    /// Playback time the stream started at, and when (app clock).
-    from: f64,
-    began: f64,
-    single: bool,
-    bg: crate::video::Background,
-}
-
 struct NetCam {
     stop: Arc<AtomicBool>,
     video: Arc<AtomicBool>,
@@ -193,6 +237,7 @@ struct NetCam {
     /// The last picture came from the video stream, not a still.
     moving: bool,
     status: Option<Result<(), String>>,
+    inbox: netcam::Mailbox,
     key: String,
 }
 
@@ -208,8 +253,8 @@ pub struct App {
     live_tex: HashMap<u32, TextureHandle>,
     live_img: HashMap<u32, Arc<ColorImage>>,
     netcams: HashMap<u32, NetCam>,
-    net_tx: mpsc::Sender<netcam::NetFrame>,
-    net_rx: mpsc::Receiver<netcam::NetFrame>,
+    /// Cameras drawn somewhere on this screen.
+    visible: HashSet<u32>,
     home_favorites: bool,
     map: map::MapView,
     // live view
@@ -244,7 +289,14 @@ pub struct App {
     pb_img: Vec<Option<Arc<ColorImage>>>,
     pb_last_render: f64,
     /// Network camera recordings being played, one per playback window.
-    pb_net: Vec<Option<PbNet>>,
+    pb_net: Vec<Option<playback::PbNet>>,
+    /// Where the player left `pb_time`; another value there means that somebody moved it.
+    pb_clock: f64,
+    /// Playing in the last frame.
+    pb_ran: bool,
+    pb_dragging: bool,
+    /// Last time somebody moved `pb_time`, and when to ask the recorder for the new time.
+    pb_moved: (f64, f64),
     bills: bills_tab::BillsState,
     pb_month: (i32, u32),
     // messages
@@ -274,7 +326,12 @@ pub struct App {
     album_loaded: bool,
     job_tx: mpsc::Sender<String>,
     job_rx: mpsc::Receiver<String>,
+    /// Files being written; the app waits for them before it closes.
+    jobs: Vec<std::thread::JoinHandle<()>>,
     dirty: bool,
+    /// Off when the state file is there but could not be read.
+    may_save: bool,
+    save_failed: bool,
     last_save: f64,
     /// Orders from the `vigil` command line and MCP server.
     control: Option<crate::control::Server>,
@@ -286,8 +343,9 @@ impl App {
         look::add_fonts(&cc.egui_ctx);
         look::set_style(&cc.egui_ctx);
         let now = now_lsec();
-        let saved = if screenshot.is_some() { Saved::fresh(now as i64) } else { load_saved(now as i64) };
-        let (net_tx, net_rx) = mpsc::channel();
+        let Opened { saved, note, may_save } = if screenshot.is_some() { Opened { saved: Saved::fresh(now as i64), note: None, may_save: false } } else { open_saved(now as i64) };
+        // The first look for ffmpeg takes a while; have the answer ready.
+        std::thread::spawn(crate::video::ffmpeg_path);
         let (job_tx, job_rx) = mpsc::channel();
         let hd = saved.settings.default_hd;
         let layout = Some(saved.settings.wall_per_page).filter(|n| LAYOUTS.contains(n)).unwrap_or(DEFAULT_LAYOUT);
@@ -307,8 +365,7 @@ impl App {
             live_tex: HashMap::new(),
             live_img: HashMap::new(),
             netcams: HashMap::new(),
-            net_tx,
-            net_rx,
+            visible: HashSet::new(),
             home_favorites: false,
             map: Default::default(),
             wall: Default::default(),
@@ -335,6 +392,10 @@ impl App {
             pb_img: vec![None; MAX_PLAYBACK_WINDOWS],
             pb_last_render: 0.0,
             pb_net: (0..MAX_PLAYBACK_WINDOWS).map(|_| None).collect(),
+            pb_clock: now - 3600.0,
+            pb_ran: false,
+            pb_dragging: false,
+            pb_moved: (0.0, 0.0),
             bills: Default::default(),
             pb_month: (1970, 1),
             msgs: Vec::new(),
@@ -361,8 +422,11 @@ impl App {
             album_loaded: false,
             job_tx,
             job_rx,
+            jobs: Vec::new(),
             // The first save encrypts passwords that an older version left readable in state.json.
             dirty: true,
+            may_save,
+            save_failed: false,
             last_save: now,
             control: None,
             lock: Default::default(),
@@ -396,6 +460,9 @@ impl App {
             _ => Tab::Live,
         };
         app.load_map();
+        if let Some(note) = note {
+            app.toast_for(note, BAD, 60.0);
+        }
         app
     }
 
@@ -414,7 +481,11 @@ impl App {
     }
 
     fn toast(&mut self, text: impl Into<String>, color: Color32) {
-        self.toasts.push(Toast { text: text.into(), color, until: self.now + 4.0 });
+        self.toast_for(text, color, 4.0);
+    }
+
+    fn toast_for(&mut self, text: impl Into<String>, color: Color32, secs: f64) {
+        self.toasts.push(Toast { text: text.into(), color, until: self.now + secs });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -482,16 +553,50 @@ impl App {
         self.msgs.iter().filter(|m| !m.read).count()
     }
 
-    fn save_png(&mut self, img: &ColorImage, prefix: &str) {
+    /// `at` is when the picture was taken, which for a recording is not now.
+    fn save_png(&mut self, img: Arc<ColorImage>, prefix: &str, at: f64) {
         let dir = album_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("{prefix}-{}.png", fmt_time(self.now as i64, "%Y%m%d-%H%M%S")));
-        match to_rgba(img) {
-            Some(buf) if buf.save(&path).is_ok() => {
-                self.toast("Captured. Saved to Pictures and Videos.", GREEN);
-                self.album_loaded = false;
+        let path = free_name(&dir, &format!("{prefix}-{}", fmt_time(at as i64, "%Y%m%d-%H%M%S")), "png");
+        // Take the name at once: the file itself comes a moment later.
+        let _ = std::fs::File::create(path.with_extension("png.part"));
+        self.run_job(move || {
+            let r = to_rgba(&img).ok_or_else(|| "bad picture".to_string()).and_then(|b| write_file(&path, |f| b.write_to(f, image::ImageFormat::Png).map_err(|e| e.to_string())));
+            match r {
+                Ok(()) => "Captured. Saved to Pictures and Videos.".into(),
+                Err(e) => format!("Failed to save the picture: {e}"),
             }
-            _ => self.toast("Capturing failed.", BAD),
+        });
+    }
+
+    /// Does slow work off the screen; what it answers is shown as a message.
+    fn run_job(&mut self, job: impl FnOnce() -> String + Send + 'static) {
+        let tx = self.job_tx.clone();
+        self.jobs.retain(|j| !j.is_finished());
+        self.jobs.push(std::thread::spawn(move || {
+            let _ = tx.send(job());
+        }));
+    }
+
+    fn save_state(&mut self) {
+        self.last_save = self.now;
+        if !self.may_save {
+            self.dirty = false;
+            return;
+        }
+        match store_saved(&self.saved) {
+            Ok(()) => {
+                self.dirty = false;
+                if std::mem::take(&mut self.save_failed) {
+                    self.toast("Settings are saved again.", GREEN);
+                }
+            }
+            // Still dirty: it is tried again.
+            Err(e) => {
+                if !std::mem::replace(&mut self.save_failed, true) {
+                    self.toast_for(format!("The settings could not be saved: {e}"), BAD, 20.0);
+                }
+            }
         }
     }
 
@@ -594,8 +699,7 @@ impl App {
 
     fn update_netcams(&mut self, ctx: &egui::Context) {
         let mut wanted = HashSet::new();
-        let net_devs: Vec<Device> = self.saved.devices.iter().filter(|d| matches!(d.kind, DeviceKind::NetCamera { .. })).cloned().collect();
-        for d in net_devs {
+        for d in &self.saved.devices {
             if let DeviceKind::NetCamera { host, user, password, channel, path } = &d.kind {
                 wanted.insert(d.id);
                 let key = format!("{host}|{user}|{password}|{channel}|{path}");
@@ -607,12 +711,21 @@ impl App {
                     let video = Arc::new(AtomicBool::new(false));
                     let hd = Arc::new(AtomicBool::new(false));
                     let still_ms = Arc::new(AtomicU64::new(netcam::REFRESH_MS));
+                    let inbox = netcam::Mailbox::default();
+                    let (ctx, rate) = (ctx.clone(), still_ms.clone());
+                    // A camera nobody looks at does not redraw the window.
+                    let wake = move || {
+                        if rate.load(Ordering::Relaxed) == netcam::REFRESH_MS {
+                            ctx.request_repaint();
+                        }
+                    };
                     netcam::spawn(
-                        netcam::CamConfig { video: video.clone(), hd: hd.clone(), still_ms: still_ms.clone(), device_id: d.id, host: host.clone(), user: user.clone(), password: password.clone(), channel: *channel, path: path.clone() },
-                        self.net_tx.clone(),
+                        netcam::CamConfig { video: video.clone(), hd: hd.clone(), still_ms: still_ms.clone(), host: host.clone(), user: user.clone(), password: password.clone(), channel: *channel, path: path.clone() },
+                        inbox.clone(),
                         stop.clone(),
+                        wake,
                     );
-                    self.netcams.insert(d.id, NetCam { stop, video, hd, still_ms, moving: false, status: None, key });
+                    self.netcams.insert(d.id, NetCam { stop, video, hd, still_ms, moving: false, status: None, inbox, key });
                 }
             }
         }
@@ -641,7 +754,8 @@ impl App {
             let still = if on_screen.contains(id) || self.cards_seen.contains(id) { netcam::REFRESH_MS } else { netcam::BACKGROUND_MS };
             n.still_ms.store(still, Ordering::Relaxed);
         }
-        self.cards_seen.clear();
+        self.visible = std::mem::take(&mut self.cards_seen);
+        self.visible.extend(&on_screen);
         // Start a few videos at a time, so the recorder and this computer aren't hit by twenty at once.
         for id in &on_screen {
             let Some(n) = self.netcams.get(id) else { continue };
@@ -650,17 +764,15 @@ impl App {
                 self.video_starts.push(now);
             }
         }
-        // Only the newest picture of each camera needs drawing.
-        let mut newest: HashMap<u32, ColorImage> = HashMap::new();
-        while let Ok(f) = self.net_rx.try_recv() {
-            let Some(n) = self.netcams.get_mut(&f.device_id) else { continue };
-            match f.result {
-                Ok(img) => {
-                    n.status = Some(Ok(()));
-                    n.moving = f.video;
-                    newest.insert(f.device_id, img);
-                }
-                Err(e) => n.status = Some(Err(e)),
+        let mut newest = Vec::new();
+        for (id, n) in &mut self.netcams {
+            let news = std::mem::take(&mut *crate::video::lock(&n.inbox));
+            if news.status.is_some() {
+                n.status = news.status;
+            }
+            if let Some(p) = news.picture {
+                n.moving = p.video;
+                newest.push((*id, p.img));
             }
         }
         for (id, img) in newest {
@@ -668,18 +780,41 @@ impl App {
         }
     }
 
+    /// The computer's clock was set back: what waits for a time must not wait until it comes round again.
+    fn clock_went_back(&mut self, by: f64) {
+        for t in [&mut self.last_render, &mut self.last_save, &mut self.msgs_built, &mut self.pb_last_render, &mut self.exit_until, &mut self.pb_moved.0, &mut self.pb_moved.1] {
+            *t -= by;
+        }
+        self.toasts.iter_mut().for_each(|t| t.until -= by);
+        if let Some(r) = &mut self.recording {
+            r.started -= by;
+            r.last -= by;
+        }
+        if let Some((_, at)) = &mut self.arming {
+            *at -= by;
+        }
+        if let Some((_, until)) = &mut self.entry {
+            *until -= by;
+        }
+        self.wall.clock_went_back(by);
+        self.lock.clock_went_back(by);
+    }
+
     fn update_state(&mut self, ctx: &egui::Context) {
         let prev = self.now;
         self.now = now_lsec();
+        if self.now < prev - 1.0 {
+            self.clock_went_back(prev - self.now);
+        }
         let dt = (self.now - prev).clamp(0.0, 0.5);
 
         self.arrange_wall();
         self.update_netcams(ctx);
 
-        // Demo cameras: draw a new picture every interval.
+        // Demo cameras on screen: draw a new picture every interval.
         if self.now - self.last_render >= LIVE_FRAME_INTERVAL {
             self.last_render = self.now;
-            let demos: Vec<Device> = self.saved.devices.iter().filter(|d| d.is_demo()).cloned().collect();
+            let demos: Vec<Device> = self.saved.devices.iter().filter(|d| d.is_demo() && (self.visible.contains(&d.id) || !self.live_tex.contains_key(&d.id))).cloned().collect();
             for d in demos {
                 let size = if self.hd && self.viewer == Some(d.id) { HD_SIZE } else { BASIC_SIZE };
                 let img = Arc::new(self.render_cam(&d, self.now, size));
@@ -687,13 +822,16 @@ impl App {
             }
         }
 
-        // Local recording: keep frames at a steady rate, stop at the cap.
+        // Local recording: pass frames on at a steady rate, stop at the cap.
         let mut finish = false;
         if let Some(rec) = &mut self.recording {
             if self.now - rec.last >= 1.0 / RECORD_FPS {
                 rec.last = self.now;
                 if let Some(img) = self.live_img.get(&rec.device_id) {
-                    rec.frames.push((**img).clone());
+                    // Full only when the encoder is far behind; then this frame is left out.
+                    if rec.to_encoder.try_send(img.clone()).is_ok() {
+                        rec.frames += 1;
+                    }
                 }
             }
             finish = self.now - rec.started >= RECORD_MAX_SECS;
@@ -715,10 +853,8 @@ impl App {
         }
         self.toasts.retain(|t| t.until > self.now);
 
-        if self.dirty && self.screenshot.is_none() && self.now - self.last_save > 1.0 {
-            store_saved(&self.saved);
-            self.dirty = false;
-            self.last_save = self.now;
+        if self.dirty && self.screenshot.is_none() && self.now - self.last_save > if self.save_failed { 10.0 } else { 1.0 } {
+            self.save_state();
         }
     }
 
@@ -759,37 +895,24 @@ impl App {
         }
     }
 
-    fn stop_recording(&mut self) {
-        let Some(rec) = self.recording.take() else { return };
-        if rec.frames.len() < 2 {
-            self.toast("Too short recorded video.", BAD);
-            return;
-        }
+    fn start_recording(&mut self, device_id: u32) {
         let dir = album_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("rec-{}.gif", fmt_time(self.now as i64, "%Y%m%d-%H%M%S")));
-        let tx = self.job_tx.clone();
-        let secs = (rec.frames.len() as f64 / RECORD_FPS).round();
-        self.toast("Saving the recording…", MUTED);
-        std::thread::spawn(move || {
-            let r = (|| -> Result<(), String> {
-                use image::codecs::gif::{GifEncoder, Repeat};
-                let file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
-                let mut enc = GifEncoder::new_with_speed(file, 10);
-                enc.set_repeat(Repeat::Infinite).map_err(|e| e.to_string())?;
-                let size = rec.frames[0].size;
-                let delay = image::Delay::from_numer_denom_ms((1000.0 / RECORD_FPS) as u32, 1);
-                for f in rec.frames.iter().filter(|f| f.size == size) {
-                    let buf = to_rgba(f).ok_or("bad frame")?;
-                    enc.encode_frame(image::Frame::from_parts(buf, 0, 0, delay)).map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            })();
-            let _ = tx.send(match r {
-                Ok(()) => format!("Recording saved ({secs} s) to Pictures and Videos."),
-                Err(e) => format!("Failed to save the recording: {e}"),
-            });
+        let path = free_name(&dir, &format!("rec-{}", fmt_time(self.now as i64, "%Y%m%d-%H%M%S")), "gif");
+        let (to_encoder, frames) = mpsc::sync_channel(RECORD_QUEUE);
+        self.recording = Some(Recording { device_id, to_encoder, frames: 0, started: self.now, last: 0.0 });
+        self.run_job(move || match encode_recording(&path, frames) {
+            Ok(()) => "Recording saved to Pictures and Videos.".into(),
+            Err(e) => format!("Failed to save the recording: {e}"),
         });
+    }
+
+    fn stop_recording(&mut self) {
+        // Letting go of the encoder's queue makes it finish the file.
+        if let Some(rec) = self.recording.take() {
+            let secs = rec.frames as f64 / RECORD_FPS;
+            self.toast(format!("Saving the recording ({secs:.0} s)…"), MUTED);
+        }
     }
 
     // ------------------------------------------------------------ frame parts
@@ -932,6 +1055,34 @@ impl App {
     }
 }
 
+impl App {
+    /// How long the picture on the screen stays right. Mouse and keyboard, and still pictures that
+    /// arrive, redraw at once in any case. Drawing 30 times a second for nothing costs as much as the video.
+    fn next_redraw(&self) -> std::time::Duration {
+        const VIDEO: u64 = 33;
+        /// Many small videos of 15 pictures a second.
+        const WALL: u64 = 50;
+        const DEMO: u64 = 100;
+        const IDLE: u64 = 250;
+        let streams = |id: &u32| self.netcams.get(id).is_some_and(|n| n.moving && n.video.load(Ordering::Relaxed));
+        let demo = |id: &u32| self.device(*id).is_some_and(|d| d.is_demo());
+        let ms = if self.lock.locked {
+            IDLE
+        } else if self.tab == Tab::Playback && self.pb_playing {
+            if self.pb_shows_recorder() { VIDEO } else { DEMO }
+        } else if self.tab == Tab::Playback && self.pb_loading() {
+            DEMO
+        } else if self.visible.iter().any(streams) {
+            if self.viewer.is_some() { VIDEO } else { WALL }
+        } else if self.visible.iter().any(demo) || self.recording.is_some() {
+            DEMO
+        } else {
+            IDLE
+        };
+        std::time::Duration::from_millis(ms)
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_state(ctx);
@@ -946,7 +1097,7 @@ impl eframe::App for App {
         if self.screenshot.is_some() {
             ctx.request_repaint();
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            ctx.request_repaint_after(self.next_redraw());
         }
     }
 
@@ -954,8 +1105,64 @@ impl eframe::App for App {
         for n in self.netcams.values() {
             n.stop.store(true, Ordering::Relaxed);
         }
-        if self.screenshot.is_none() {
-            store_saved(&self.saved);
+        self.pb_net.clear();
+        self.stop_recording();
+        if self.screenshot.is_none() && self.dirty {
+            self.save_state();
         }
+        for j in self.jobs.drain(..) {
+            let _ = j.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("vigil-files-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn two_captures_in_one_second_are_two_files() {
+        let d = test_dir("names");
+        let mut names = Vec::new();
+        for _ in 0..3 {
+            let p = free_name(&d, "cap-1", "png");
+            write_file(&p, |f| std::io::Write::write_all(f, b"x").map_err(|e| e.to_string())).unwrap();
+            names.push(p.file_name().unwrap().to_string_lossy().to_string());
+        }
+        assert_eq!(names, ["cap-1.png", "cap-1-2.png", "cap-1-3.png"]);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_failed_file_leaves_nothing_behind() {
+        let d = test_dir("failed");
+        assert!(write_file(&d.join("a.gif"), |_| Err("no".into())).is_err());
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_recording_keeps_all_frames_when_the_quality_changes() {
+        use image::AnimationDecoder;
+        let d = test_dir("gif");
+        let (tx, rx) = mpsc::sync_channel(RECORD_QUEUE);
+        for size in [[64, 36], [64, 36], [128, 72], [64, 36]] {
+            tx.send(Arc::new(ColorImage::new(size, Color32::RED))).unwrap();
+        }
+        drop(tx);
+        let p = d.join("r.gif");
+        encode_recording(&p, rx).unwrap();
+        let gif = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(std::fs::File::open(&p).unwrap())).unwrap();
+        let frames = gif.into_frames().collect_frames().unwrap();
+        assert_eq!(frames.len(), 4);
+        assert!(frames.iter().all(|f| f.buffer().dimensions() == (64, 36)));
+        std::fs::remove_dir_all(d).unwrap();
     }
 }

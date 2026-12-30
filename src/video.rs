@@ -1,10 +1,11 @@
 //! Smooth live video: runs ffmpeg on the camera's RTSP stream and reads raw frames.
 //! Falls back to still pictures (netcam) when ffmpeg is missing or the stream fails.
-use egui::ColorImage;
+use egui::{Color32, ColorImage};
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub const RTSP_PORT: u16 = 554;
 pub const FPS: u32 = 15;
@@ -87,43 +88,94 @@ pub fn ffmpeg_args(input: &str, hd: bool) -> Vec<String> {
         // 5 s without data = give up (microseconds).
         a.extend(["-rtsp_transport", "tcp", "-timeout", "5000000"].map(String::from));
     }
-    a.extend(["-fflags", "nobuffer", "-flags", "low_delay", "-i"].map(String::from));
-    a.push(input.into());
+    // Without these, ffmpeg watches the stream for a while to guess its frame rate and then throws
+    // those frames away, so the first picture comes one or two key frames (seconds) later.
+    a.extend(["-fpsprobesize", "0", "-flags", "low_delay"].map(String::from));
+    if !hd {
+        // The small stream is easy work; many cameras play at once.
+        a.extend(["-threads", "1"].map(String::from));
+    }
+    a.extend(["-i".into(), input.into()]);
     a.extend(["-an", "-vf"].map(String::from));
     a.push(vf);
     a.extend(["-pix_fmt", "rgba", "-f", "rawvideo", "-"].map(String::from));
     a
 }
 
+/// A panic in another thread must not take the app down with it.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The end of what ffmpeg wrote to stderr. It has to be read all the time, or ffmpeg stops when the pipe is full.
+type Said = std::thread::JoinHandle<Vec<u8>>;
+const SAID_MAX: usize = 4096;
+
+fn listen(mut err: impl Read + Send + 'static) -> Said {
+    std::thread::spawn(move || {
+        let mut tail = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = err.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            tail.extend_from_slice(&buf[..n]);
+            if tail.len() > SAID_MAX {
+                tail.drain(..tail.len() - SAID_MAX);
+            }
+        }
+        tail
+    })
+}
+
 pub struct Stream {
-    child: Child,
+    child: Arc<Mutex<Child>>,
+    out: ChildStdout,
+    said: Option<Said>,
     w: usize,
     h: usize,
 }
 
 impl Stream {
     pub fn open(ffmpeg: &PathBuf, input: &str, hd: bool) -> Result<Stream, String> {
-        let (w, h) = frame_size(hd);
-        let mut c = Command::new(ffmpeg);
-        c.args(ffmpeg_args(input, hd)).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-        hide_window(&mut c);
-        let child = c.spawn().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
-        Ok(Stream { child, w, h })
+        Self::start(ffmpeg, ffmpeg_args(input, hd), hd)
     }
 
-    /// Next frame; Err when the stream ended or broke.
-    pub fn next(&mut self) -> Result<ColorImage, String> {
-        let mut buf = vec![0u8; self.w * self.h * 4];
-        let out = self.child.stdout.as_mut().ok_or("no video output")?;
-        out.read_exact(&mut buf).map_err(|_| "The video stream stopped.".to_string())?;
-        Ok(ColorImage::from_rgba_unmultiplied([self.w, self.h], &buf))
+    fn start(ffmpeg: &PathBuf, args: Vec<String>, hd: bool) -> Result<Stream, String> {
+        let (w, h) = frame_size(hd);
+        let mut c = Command::new(ffmpeg);
+        c.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        hide_window(&mut c);
+        let mut child = c.spawn().map_err(|e| format!("Could not start ffmpeg: {e}"))?;
+        let out = child.stdout.take().ok_or("no video output")?;
+        let said = child.stderr.take().map(listen);
+        Ok(Stream { child: Arc::new(Mutex::new(child)), out, said, w, h })
     }
+
+    /// Next frame; None when the stream ended or broke.
+    pub fn next(&mut self) -> Option<ColorImage> {
+        // ffmpeg writes opaque RGBA, which is how egui keeps its pixels: read them where they will stay.
+        let mut pixels = vec![Color32::TRANSPARENT; self.w * self.h];
+        self.out.read_exact(bytemuck::cast_slice_mut(&mut pixels)).ok()?;
+        Some(ColorImage { size: [self.w, self.h], pixels })
+    }
+
+    /// What ffmpeg said about a stream that ended.
+    fn last_words(&mut self) -> Vec<u8> {
+        end(&self.child);
+        self.said.take().and_then(|s| s.join().ok()).unwrap_or_default()
+    }
+}
+
+fn end(child: &Mutex<Child>) {
+    let mut c = lock(child);
+    let _ = c.kill();
+    let _ = c.wait();
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        end(&self.child);
     }
 }
 
@@ -138,7 +190,7 @@ pub fn play(
     let mut s = Stream::open(ffmpeg, input, hd)?;
     let mut n = 0;
     while keep_going() {
-        let img = s.next()?;
+        let Some(img) = s.next() else { return Err("The video stream stopped.".into()) };
         n += 1;
         if !on_frame(img) {
             break;
@@ -171,18 +223,17 @@ mod tests {
     fn reads_frames_from_ffmpeg() {
         let Some(ff) = ffmpeg_path() else { return };
         // A generated 4:3 test picture (lavfi) instead of a camera.
-        let mut c = Command::new(&ff);
         let mut args = ffmpeg_args("testsrc=size=320x240:rate=15:duration=1", false);
         let i = args.iter().position(|a| a == "-i").unwrap();
         args.insert(i, "lavfi".into());
         args.insert(i, "-f".into());
-        c.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
-        let child = c.spawn().unwrap();
-        let mut st = Stream { child, w: 640, h: 360 };
+        let mut st = Stream::start(&ff, args, false).unwrap();
         let f = st.next().unwrap();
         assert_eq!(f.size, [640, 360]);
         // Letter-boxed 4:3 picture: left edge is padding (black), middle is not.
-        assert_eq!(f.pixels[360 / 2 * 640].r(), 0);
+        assert_eq!(f.pixels[360 / 2 * 640], Color32::BLACK);
+        assert!(f.pixels.iter().all(|p| p.a() == 255));
+        assert!(f.pixels[360 / 2 * 640..][..640].iter().any(|p| p.r() > 100));
     }
 }
 
@@ -215,61 +266,156 @@ pub fn playback_url(host: &str, user: &str, pass: &str, channel: u32, start_lsec
     format!("rtsp://{auth}{}:{RTSP_PORT}/Streaming/tracks/{channel}01?starttime={t}", bare_host(host))
 }
 
-/// A recording being played in the background; frames arrive on `rx`.
+/// The newest picture of a stream. Older ones are dropped, so nothing piles up while the window is not drawn.
+#[derive(Default)]
+struct Playing {
+    picture: Option<ColorImage>,
+    /// Frames so far. ffmpeg fills gaps to a steady `FPS`, so this is also how far into the recording we are.
+    frames: u64,
+    ended: Option<Result<(), String>>,
+    child: Option<Arc<Mutex<Child>>>,
+}
+
+/// A recording being played in the background.
 pub struct Background {
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    pub rx: std::sync::mpsc::Receiver<Result<ColorImage, String>>,
+    stop: Arc<AtomicBool>,
+    now: Arc<Mutex<Playing>>,
+}
+
+pub struct News {
+    /// The newest picture, if there is a new one, and its time in seconds after the start.
+    pub picture: Option<(ColorImage, f64)>,
+    /// Ok = the recording ended, Err = why it could not be played.
+    pub ended: Option<Result<(), String>>,
 }
 
 impl Background {
-    /// `frames`: Some(1) = just one picture (paused / seeking), None = keep playing.
-    pub fn start(url: String, hd: bool, frames: Option<u64>) -> Background {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let (tx, rx) = std::sync::mpsc::channel();
-        let s2 = stop.clone();
+    pub fn start(url: String, hd: bool) -> Background {
+        let args = ffmpeg_args(&url, hd);
+        Self::start_with(args, url, hd)
+    }
+
+    fn start_with(args: Vec<String>, url: String, hd: bool) -> Background {
+        let stop = Arc::new(AtomicBool::new(false));
+        let now = Arc::new(Mutex::new(Playing::default()));
+        let (stop2, now2) = (stop.clone(), now.clone());
         std::thread::spawn(move || {
-            let Some(ff) = ffmpeg_path() else {
-                let _ = tx.send(Err("ffmpeg was not found next to the app.".into()));
-                return;
-            };
-            let mut left = frames;
-            let r = play(&ff, &url, hd, || !s2.load(Ordering::Relaxed), |img| {
-                if tx.send(Ok(img)).is_err() {
-                    return false;
-                }
-                match &mut left {
-                    Some(n) => {
-                        *n -= 1;
-                        *n > 0
-                    }
-                    None => true,
-                }
-            });
-            if let Err(e) = r {
-                if !s2.load(Ordering::Relaxed) {
-                    let _ = tx.send(Err(e));
-                }
-            }
+            let r = Self::run(args, &url, hd, &stop2, &now2);
+            lock(&now2).ended = Some(r);
         });
-        Background { stop, rx }
+        Background { stop, now }
+    }
+
+    fn run(args: Vec<String>, url: &str, hd: bool, stop: &AtomicBool, now: &Mutex<Playing>) -> Result<(), String> {
+        let ff = ffmpeg_path().ok_or("ffmpeg was not found next to the app.")?;
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let mut s = Stream::start(&ff, args, hd)?;
+        lock(now).child = Some(s.child.clone());
+        // `drop` sets `stop` before it looks for the child, so one of the two always ends it.
+        while !stop.load(Ordering::SeqCst) {
+            let Some(img) = s.next() else {
+                let said = s.last_words();
+                let shown = lock(now).frames > 0;
+                return if shown || stop.load(Ordering::SeqCst) { Ok(()) } else { Err(recording_error(&said, url)) };
+            };
+            let mut n = lock(now);
+            n.picture = Some(img);
+            n.frames += 1;
+        }
+        Ok(())
+    }
+
+    pub fn news(&self) -> News {
+        let mut n = lock(&self.now);
+        let at = n.frames.saturating_sub(1) as f64 / FPS as f64;
+        News { picture: n.picture.take().map(|p| (p, at)), ended: n.ended.take() }
     }
 }
 
 impl Drop for Background {
+    /// Ends the connection to the recorder now, not when its next picture arrives: it allows only a few.
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(c) = lock(&self.now).child.take() {
+            let _ = lock(&c).kill();
+        }
     }
 }
 
 #[cfg(test)]
 mod playback_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let from = Instant::now();
+        while !done() {
+            assert!(from.elapsed() < Duration::from_secs(15), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A generated picture instead of a recorder.
+    fn generated(source: &str) -> Background {
+        let mut args = ffmpeg_args(source, false);
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        args.splice(i..i, ["-re", "-f", "lavfi"].map(String::from));
+        Background::start_with(args, String::new(), false)
+    }
+
+    #[test]
+    fn keeps_only_the_newest_picture_and_counts_time() {
+        if ffmpeg_path().is_none() {
+            return;
+        }
+        let b = generated("testsrc=size=320x240:rate=15:duration=1");
+        let mut ended = None;
+        wait_for("the end", || {
+            ended = lock(&b.now).ended.clone();
+            ended.is_some()
+        });
+        assert_eq!(ended, Some(Ok(())));
+        let n = b.news();
+        let (_, at) = n.picture.expect("the last picture");
+        assert!((0.8..1.1).contains(&at), "{at}");
+        assert!(b.news().picture.is_none());
+    }
+
+    #[test]
+    fn leaving_a_recording_ends_ffmpeg_at_once() {
+        if ffmpeg_path().is_none() {
+            return;
+        }
+        let b = generated("testsrc=size=320x240:rate=15");
+        wait_for("a picture", || lock(&b.now).frames > 0);
+        let child = lock(&b.now).child.clone().unwrap();
+        drop(b);
+        wait_for("ffmpeg to end", || matches!(lock(&child).try_wait(), Ok(Some(_))));
+    }
+
+    #[test]
+    fn says_why_a_recording_does_not_play() {
+        if ffmpeg_path().is_none() {
+            return;
+        }
+        let b = Background::start("rtsp://u:secret@127.0.0.1:1/Streaming/tracks/101".into(), false);
+        let mut ended = None;
+        wait_for("an answer", || {
+            ended = b.news().ended;
+            ended.is_some()
+        });
+        let e = ended.unwrap().unwrap_err();
+        assert!(e.contains("did not answer") && !e.contains("secret"), "{e}");
+    }
+
     #[test]
     fn builds_playback_url_in_local_time() {
         // 2026-12-08 14:30:05 local
         let t = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap().and_hms_opt(14, 30, 5).unwrap().and_utc().timestamp();
         assert_eq!(
-            super::playback_url("192.168.1.100", "cctvapi", "pw", 1, t),
+            playback_url("192.168.1.100", "cctvapi", "pw", 1, t),
             "rtsp://cctvapi:pw@192.168.1.100:554/Streaming/tracks/101?starttime=20261208T143005Z"
         );
     }
@@ -302,7 +448,8 @@ fn hide_sign_in(text: &str, url: &str) -> String {
 
 fn recording_error(stderr: &[u8], url: &str) -> String {
     let text = hide_sign_in(&String::from_utf8_lossy(stderr), url);
-    if text.contains("401") {
+    // Not only "401": the address in the message has it too, for camera 4 or at 14:01.
+    if text.contains("401 Unauthorized") {
         return "Wrong user name or password.".into();
     }
     if ["Connection refused", "timed out", "No route to host", "unreachable", "Host is down"].iter().any(|m| text.contains(m)) {
@@ -360,5 +507,8 @@ mod clip_tests {
         assert!(!e.contains("p%40ss") && !e.contains("cctvapi"), "{e}");
         assert!(e.contains("192.168.1.100"));
         assert_eq!(recording_error(b"method DESCRIBE failed: 401 Unauthorized", &url), "Wrong user name or password.");
+        let url = playback_url("192.168.1.100", "cctvapi", "p", 4, 0);
+        let e = recording_error(format!("Connection refused\nError opening input file {url}.").as_bytes(), &url);
+        assert!(e.contains("did not answer"), "{e}");
     }
 }

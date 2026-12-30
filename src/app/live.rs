@@ -20,6 +20,12 @@ pub(super) struct Wall {
     turned: f64,
 }
 
+impl Wall {
+    pub(super) fn clock_went_back(&mut self, by: f64) {
+        self.turned -= by;
+    }
+}
+
 /// The next camera in the list, wrapping around at both ends.
 fn step(list: &[u32], from: u32, by: isize) -> Option<u32> {
     let n = list.len() as isize;
@@ -275,12 +281,12 @@ impl App {
                     if recording.is_some() {
                         self.stop_recording();
                     } else {
-                        self.recording = Some(Recording { device_id: d.id, frames: Vec::new(), started: self.now, last: 0.0 });
+                        self.start_recording(d.id);
                     }
                 }
                 if dark_button(ui, icons::SHOT, "Capture", "Save this picture to this computer", has_picture, false).clicked() {
                     if let Some(img) = self.live_img.get(&d.id).cloned() {
-                        self.save_png(&img, "cap");
+                        self.save_png(img, "cap", self.now);
                     }
                 }
                 if let Some(hd) = segments(ui, self.hd, &[(true, "High quality", "Full stream from the camera"), (false, "Data saver", "Small stream, for slow connections")]) {
