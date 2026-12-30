@@ -22,6 +22,16 @@ struct Entry {
     key: String,
     #[serde(default)]
     lock: Option<LockHash>,
+    /// Wrong codes since the last right one. Kept here so that opening the app again is no fresh start.
+    #[serde(default)]
+    tries: Tries,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
+pub struct Tries {
+    pub wrong: u32,
+    /// The app's clock ("local seconds").
+    pub wait_until: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -121,7 +131,7 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 fn fresh_entry() -> Entry {
-    Entry { key: B64.encode(random::<32>()), lock: None }
+    Entry { key: B64.encode(random::<32>()), lock: None, tries: Tries::default() }
 }
 
 fn entry_or_new() -> Result<Entry, String> {
@@ -239,6 +249,17 @@ pub fn check_code(code: &str) -> bool {
     B64.decode(&l.salt).map_or(false, |salt| hash_code(code, &salt, l.rounds) == l.hash)
 }
 
+pub fn tries() -> Tries {
+    entry().ok().flatten().map(|e| e.tries).unwrap_or_default()
+}
+
+pub fn set_tries(t: Tries) -> Result<(), String> {
+    match entry()? {
+        Some(e) if e.tries != t => write_entry(&Entry { tries: t, ..e }),
+        _ => Ok(()),
+    }
+}
+
 /// Sets, changes or (None) removes the lock code.
 pub fn set_code(code: Option<&str>) -> Result<(), String> {
     let mut e = entry_or_new()?;
@@ -269,7 +290,7 @@ mod tests {
             id: 9,
             name: "Cashier".into(),
             serial: "x".into(),
-            kind: DeviceKind::NetCamera { host: "h".into(), user: "u".into(), password: password.into(), channel: 1, path: String::new() },
+            kind: DeviceKind::NetCamera { host: "h".into(), user: "u".into(), password: password.into(), channel: 1, rtsp_port: 554, path: String::new() },
             favorite: false,
             notify: true,
         });
@@ -312,6 +333,14 @@ mod tests {
         let mut again: Saved = serde_json::from_str(&text).unwrap();
         open_secrets(&mut again);
         assert_eq!(password(&again), "รหัส-p@ss");
+        // Wrong tries survive a restart too.
+        set_tries(Tries { wrong: 6, wait_until: 99 }).unwrap();
+        forget_cache();
+        assert_eq!(tries(), Tries { wrong: 6, wait_until: 99 });
+        assert!(check_code("2468"));
+        set_tries(Tries::default()).unwrap();
+        // An entry from an older version has no tries.
+        assert_eq!(serde_json::from_str::<Entry>(r#"{"key":"k"}"#).unwrap().tries, Tries::default());
         set_code(None).unwrap();
         assert!(!has_lock() && !check_code("2468"));
 

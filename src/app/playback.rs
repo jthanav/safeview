@@ -174,7 +174,7 @@ impl App {
         let settled = !self.pb_dragging && self.now >= self.pb_moved.1;
         for w in 0..MAX_PLAYBACK_WINDOWS {
             let dev = if self.is_net(w) { self.pb_cams[w].and_then(|id| self.device(id)).cloned() } else { None };
-            let Some(Device { id, kind: DeviceKind::NetCamera { host, user, password, channel, .. }, .. }) = dev else {
+            let Some(Device { id, kind: DeviceKind::NetCamera { host, user, password, channel, rtsp_port, .. }, .. }) = dev else {
                 self.pb_net[w] = None;
                 continue;
             };
@@ -194,7 +194,7 @@ impl App {
                 Step::Start if settled => {
                     p.from = self.pb_time.min(self.now - NET_DELAY).floor();
                     p.state = PbState::Loading;
-                    p.bg = Some(crate::video::Background::start(crate::video::playback_url(&host, &user, &password, channel, p.from as i64), self.hd));
+                    p.bg = Some(crate::video::Background::start(crate::video::playback_url(&host, rtsp_port, &user, &password, channel, p.from as i64), self.hd));
                 }
                 _ => {}
             }
@@ -297,6 +297,28 @@ impl App {
             });
     }
 
+    /// Days of a month with recordings, once the recorder has answered. Asked again now and then, as days are added.
+    fn recorded_days(&mut self, ctx: &egui::Context, y: i32, m: u32) -> Option<std::collections::BTreeSet<u32>> {
+        const AGAIN: f64 = 1800.0;
+        let id = self.pb_cams[self.pb_sel]?;
+        // Not before the password is known to be right: wrong tries lock the recorder.
+        let signed_in = self.netcams.get(&id).is_some_and(|n| matches!(n.status, Some(Ok(()))));
+        let DeviceKind::NetCamera { host, user, password, channel, .. } = self.device(id)?.kind.clone() else { return None };
+        let old = self.pb_days.get(&(id, y, m)).map(|d| d.0);
+        if signed_in && old.is_none_or(|t| !(0.0..AGAIN).contains(&(self.now - t))) {
+            let slot = self.pb_days.entry((id, y, m)).or_insert_with(|| (0.0, Default::default()));
+            slot.0 = self.now;
+            let (out, ctx) = (slot.1.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                if let Ok(d) = netcam::recorded_days(&host, &user, &password, channel, y, m) {
+                    *crate::video::lock(&out) = Some(d);
+                    ctx.request_repaint();
+                }
+            });
+        }
+        self.pb_days.get(&(id, y, m)).and_then(|d| crate::video::lock(&d.1).clone())
+    }
+
     fn ui_calendar(&mut self, ui: &mut Ui) {
         use chrono::{Datelike, NaiveDate};
         let (y, m) = self.pb_month;
@@ -326,6 +348,8 @@ impl App {
         let today = (self.now / 86400.0).floor() as i64;
         let cur = (self.pb_time / 86400.0).floor() as i64;
         let has_cam = self.pb_cams[self.pb_sel].and_then(|id| self.device(id)).map_or(false, |d| d.is_camera());
+        let net = self.is_net(self.pb_sel);
+        let days = if net { self.recorded_days(ui.ctx(), y, m) } else { None };
         let cw = ((ui.available_width() - 12.0) / 7.0).floor();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -347,19 +371,21 @@ impl App {
                     }
                     let i = idx - lead;
                     let day = first_day + i;
-                    let recorded = has_cam && day <= today && day > today - RECORDING_DAYS;
+                    // Recorders keep more or fewer days than the demo; any past day may be tried.
+                    let open = has_cam && day <= today && (net || day > today - RECORDING_DAYS);
+                    let recorded = open && if net { days.as_ref().is_some_and(|d| d.contains(&(i as u32 + 1))) } else { true };
                     let p = ui.painter();
                     if day == cur {
                         p.rect_filled(r, 6.0, ACCENT);
-                    } else if resp.hovered() && recorded {
+                    } else if resp.hovered() && open {
                         p.rect_filled(r, 6.0, Color32::from_gray(240));
                     }
-                    let col_t = if day == cur { Color32::WHITE } else if recorded { TEXT } else { Color32::from_gray(190) };
+                    let col_t = if day == cur { Color32::WHITE } else if open { TEXT } else { Color32::from_gray(190) };
                     p.text(r.center() - vec2(0.0, 3.0), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(13.0), col_t);
                     if recorded {
                         p.circle_filled(r.center() + vec2(0.0, 9.0), 2.0, if day == cur { Color32::WHITE } else { BLUE });
                     }
-                    if resp.clicked() && recorded {
+                    if resp.clicked() && open {
                         let sod = (self.pb_time - cur as f64 * 86400.0).max(0.0);
                         self.pb_time = (day as f64 * 86400.0 + sod).min(self.now - 1.0);
                         self.pb_last_render = 0.0;

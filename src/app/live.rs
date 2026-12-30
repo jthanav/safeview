@@ -380,8 +380,19 @@ impl App {
             p.text(mid, Align2::CENTER_CENTER, "Camera disconnected", bold(18.0), NIGHT_TEXT);
             let g = fitted(&p, status, FontId::proportional(14.0), NIGHT_MUTED, rect.width() - 40.0);
             p.galley(mid + vec2(-g.size().x / 2.0, 16.0), g, NIGHT_MUTED);
-            let r = Rect::from_center_size(mid + vec2(0.0, 72.0), vec2(230.0, 44.0));
+            let host = match &d.kind {
+                DeviceKind::NetCamera { host, .. } if host.starts_with("https://") => host.clone(),
+                _ => String::new(),
+            };
+            let print = netcam::offered(&crate::video::bare_host(&host));
+            let r = Rect::from_center_size(mid + vec2(0.0, 72.0), vec2(if print.is_some() { 420.0 } else { 230.0 }, 44.0));
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r).layout(Layout::left_to_right(Align::Center)), |ui| {
+                if let Some(print) = &print {
+                    let hint = format!("Do this only on the shop's own network. SHA-256 fingerprint {}…", short_print(print));
+                    if dark_button(ui, icons::LOCK, "Trust this recorder", &hint, true, false).clicked() {
+                        self.trust_recorder(&host);
+                    }
+                }
                 if dark_button(ui, icons::ROT, "Try again", "", true, false).clicked() {
                     netcam::try_sign_in_again();
                     // A new connection starts in the next frame.

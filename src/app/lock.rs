@@ -33,6 +33,11 @@ fn wait_after(wrong: u32) -> f64 {
     }
 }
 
+/// When a try is allowed again. Never longer than the wait itself, should the clock have been set back.
+fn wait_left(t: vault::Tries, now: f64) -> f64 {
+    (t.wait_until as f64).min(now + wait_after(t.wrong))
+}
+
 fn check_new(new: &str, repeat: &str) -> Result<(), String> {
     if new.chars().count() < vault::MIN_CODE_LEN {
         Err(format!("The code needs at least {} characters.", vault::MIN_CODE_LEN))
@@ -46,7 +51,8 @@ fn check_new(new: &str, repeat: &str) -> Result<(), String> {
 impl LockState {
     pub fn at_start(now: f64) -> Self {
         let enabled = vault::has_lock();
-        LockState { locked: enabled, enabled, last_input: now, ..Default::default() }
+        let t = vault::tries();
+        LockState { locked: enabled, enabled, last_input: now, wrong: t.wrong, wait_until: wait_left(t, now), ..Default::default() }
     }
 
     /// Checks a typed code, counting wrong ones.
@@ -54,12 +60,19 @@ impl LockState {
         if now < self.wait_until {
             return Err(format!("Too many wrong codes. Wait {:.0} s.", (self.wait_until - now).ceil()));
         }
+        // Counted before the code is checked: closing the app at the right moment saves no try.
+        self.wrong += 1;
+        let until = now + wait_after(self.wrong);
+        let kept = vault::set_tries(vault::Tries { wrong: self.wrong, wait_until: until.ceil() as i64 });
         if vault::check_code(code) {
             self.wrong = 0;
+            let _ = vault::set_tries(Default::default());
             return Ok(());
         }
-        self.wrong += 1;
-        self.wait_until = now + wait_after(self.wrong);
+        self.wait_until = until;
+        if let Err(e) = kept {
+            return Err(format!("Wrong code. (It could not be counted: {e})"));
+        }
         Err("Wrong code.".into())
     }
 
@@ -240,6 +253,15 @@ mod tests {
     #[test]
     fn waits_grow_after_five_wrong_codes() {
         assert_eq!([1, 4, 5, 6, 7, 40].map(wait_after), [0.0, 0.0, 30.0, 60.0, 120.0, 900.0]);
+    }
+
+    #[test]
+    fn a_wait_goes_on_after_opening_the_app_again() {
+        let t = vault::Tries { wrong: 6, wait_until: 1060 };
+        assert_eq!(wait_left(t, 1010.0), 1060.0);
+        assert!(wait_left(t, 2000.0) < 2000.0);
+        // The clock was set back a day: the wait stays a minute.
+        assert_eq!(wait_left(t, 100.0), 160.0);
     }
 
     #[test]

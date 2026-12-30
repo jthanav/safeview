@@ -82,6 +82,9 @@ pub enum DeviceKind {
         user: String,
         password: String,
         channel: u32,
+        /// Port of the video; the pictures and settings use the port in `host`.
+        #[serde(default = "default_rtsp_port")]
+        rtsp_port: u16,
         path: String,
     },
     AlarmHub,
@@ -368,6 +371,10 @@ pub struct Settings {
     pub lock_after_mins: u32,
 }
 
+fn default_rtsp_port() -> u16 {
+    crate::video::RTSP_PORT
+}
+
 fn default_layout() -> usize {
     DEFAULT_LAYOUT
 }
@@ -401,6 +408,9 @@ pub struct Saved {
     /// Where each camera is, by device id.
     #[serde(default)]
     pub places: HashMap<u32, Place>,
+    /// Certificates of recorders that made their own, by address: the SHA-256 the person agreed to.
+    #[serde(default)]
+    pub trusted: BTreeMap<String, String>,
 }
 
 /// Where a camera is in the shop.
@@ -519,6 +529,22 @@ impl Saved {
         placed
     }
 
+    /// Messages are gone after `MESSAGE_DAYS`; what was noted about them can go too.
+    pub fn forget_old(&mut self, now: i64) {
+        let oldest = now - (MESSAGE_DAYS + 1) * 86400;
+        let recent = |id: &String| {
+            let parts: Vec<&str> = id.split('-').collect();
+            let at = match parts.as_slice() {
+                ["hub", at, _] => at.parse::<i64>().ok(),
+                [_, day, _] => day.parse::<i64>().ok().and_then(|d| (d + 1).checked_mul(86400)),
+                _ => None,
+            };
+            at.is_none_or(|t| t >= oldest)
+        };
+        self.read.retain(recent);
+        self.deleted.retain(recent);
+    }
+
     pub fn fresh(now: i64) -> Self {
         Saved {
             devices: demo_devices(),
@@ -533,6 +559,7 @@ impl Saved {
             settings: Settings::default(),
             ccos: CcosSettings::default(),
             places: HashMap::new(),
+            trusted: BTreeMap::new(),
         }
     }
 }
@@ -598,6 +625,7 @@ fn open_state(dir: &Path, now: i64, keep_damaged: bool) -> Opened {
 pub fn open_saved(now: i64) -> Opened {
     let mut o = open_state(&data_dir(), now, true);
     crate::vault::open_secrets(&mut o.saved);
+    crate::netcam::set_trusted(&o.saved.trusted);
     o
 }
 
@@ -605,6 +633,7 @@ pub fn open_saved(now: i64) -> Opened {
 pub fn load_saved(now: i64) -> Saved {
     let mut s = open_state(&data_dir(), now, false).saved;
     crate::vault::open_secrets(&mut s);
+    crate::netcam::set_trusted(&s.trusted);
     s
 }
 
@@ -703,7 +732,7 @@ mod tests {
 
     #[test]
     fn a_map_places_cameras_by_channel() {
-        let cam = |id, channel| Device { id, name: String::new(), serial: String::new(), kind: DeviceKind::NetCamera { host: "h".into(), user: String::new(), password: String::new(), channel, path: String::new() }, favorite: false, notify: false };
+        let cam = |id, channel| Device { id, name: String::new(), serial: String::new(), kind: DeviceKind::NetCamera { host: "h".into(), user: String::new(), password: String::new(), channel, rtsp_port: 554, path: String::new() }, favorite: false, notify: false };
         let mut s = Saved::fresh(0);
         s.devices = vec![cam(1, 8), cam(2, 9), cam(3, 30)];
         s.places.insert(2, Place { zone: "Mine".into(), pin: None });
@@ -716,6 +745,25 @@ mod tests {
         s.places.get_mut(&1).unwrap().pin.as_mut().unwrap().x = 99.0;
         assert_eq!(s.place_from_plan(&plans), 0);
         assert_eq!(s.pin(1).unwrap().x, 99.0);
+    }
+
+    #[test]
+    fn notes_about_old_messages_are_dropped() {
+        let mut s = Saved::fresh(0);
+        let day = 20_000;
+        for id in ["1-19000-3".to_string(), format!("1-{day}-3"), "hub-5-1".into(), format!("hub-{}-1", day * 86400), "odd".into()] {
+            s.read.insert(id.clone());
+            s.deleted.insert(id);
+        }
+        s.forget_old(day * 86400);
+        assert_eq!((s.read.len(), s.deleted.len()), (3, 3));
+        assert!(s.read.contains("odd") && !s.read.contains("hub-5-1"));
+    }
+
+    #[test]
+    fn cameras_saved_before_the_video_port_use_554() {
+        let k: DeviceKind = serde_json::from_str(r#"{"NetCamera":{"host":"h","user":"","password":"","channel":1,"path":""}}"#).unwrap();
+        assert!(matches!(k, DeviceKind::NetCamera { rtsp_port: 554, .. }));
     }
 
     fn test_dir(name: &str) -> PathBuf {

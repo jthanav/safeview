@@ -84,6 +84,12 @@ fn write_file(path: &std::path::Path, write: impl FnOnce(&mut std::io::BufWriter
     done
 }
 
+/// First bytes of a certificate's fingerprint, as recorders and browsers write them.
+fn short_print(print: &str) -> String {
+    let pairs: Vec<String> = print.as_bytes().chunks(2).take(10).map(|c| String::from_utf8_lossy(c).to_uppercase()).collect();
+    pairs.join(":")
+}
+
 fn full_uv() -> Rect {
     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
 }
@@ -196,6 +202,7 @@ struct AddForm {
     user: String,
     pass: String,
     channel: String,
+    rtsp_port: String,
     path: String,
     error: String,
     /// Running "Find cameras" request; the worker thread fills it in.
@@ -210,6 +217,7 @@ impl AddForm {
         AddForm {
             by_ip: true,
             channel: "1".into(),
+            rtsp_port: crate::video::RTSP_PORT.to_string(),
             host: "192.168.1.100".into(),
             user: "cctvapi".into(),
             path: netcam::DEFAULT_PATH.into(),
@@ -224,7 +232,7 @@ struct DevForm {
     notify: bool,
     favorite: bool,
     zone: String,
-    net: Option<(String, String, String, String, String)>,
+    net: Option<(String, String, String, String, String, String)>,
     confirm_delete: bool,
     error: String,
 }
@@ -299,6 +307,8 @@ pub struct App {
     pb_moved: (f64, f64),
     bills: bills_tab::BillsState,
     pb_month: (i32, u32),
+    /// Days with recordings by camera and month, and when the recorder was asked.
+    pb_days: HashMap<(u32, i32, u32), (f64, Arc<std::sync::Mutex<Option<std::collections::BTreeSet<u32>>>>)>,
     // messages
     msgs: Vec<Msg>,
     msgs_built: f64,
@@ -398,6 +408,7 @@ impl App {
             pb_moved: (0.0, 0.0),
             bills: Default::default(),
             pb_month: (1970, 1),
+            pb_days: HashMap::new(),
             msgs: Vec::new(),
             msgs_built: 0.0,
             known_ids: HashSet::new(),
@@ -441,6 +452,7 @@ impl App {
         if let Some(first) = cams.first() {
             app.pb_cams[0] = Some(*first);
         }
+        app.saved.forget_old(now as i64);
         app.rebuild_messages(true);
         // For checking other screens: SAFEVIEW_TAB=map|home|playback|bills|messages|me|lock
         app.tab = match std::env::var("SAFEVIEW_TAB").as_deref() {
@@ -488,6 +500,23 @@ impl App {
         self.toasts.push(Toast { text: text.into(), color, until: self.now + secs });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
+        }
+    }
+
+    /// The person agreed to the certificate that the recorder at this address shows.
+    fn trust_recorder(&mut self, host: &str) {
+        let host = crate::video::bare_host(host).to_ascii_lowercase();
+        let Some(print) = netcam::offered(&host) else { return };
+        netcam::trust(&host, &print);
+        self.saved.trusted.insert(host.clone(), print);
+        self.dirty = true;
+        // Its cameras connect anew in the next frame.
+        for d in &self.saved.devices {
+            if matches!(&d.kind, DeviceKind::NetCamera { host: h, .. } if crate::video::bare_host(h).eq_ignore_ascii_case(&host)) {
+                if let Some(n) = self.netcams.remove(&d.id) {
+                    n.stop.store(true, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -700,9 +729,9 @@ impl App {
     fn update_netcams(&mut self, ctx: &egui::Context) {
         let mut wanted = HashSet::new();
         for d in &self.saved.devices {
-            if let DeviceKind::NetCamera { host, user, password, channel, path } = &d.kind {
+            if let DeviceKind::NetCamera { host, user, password, channel, rtsp_port, path } = &d.kind {
                 wanted.insert(d.id);
-                let key = format!("{host}|{user}|{password}|{channel}|{path}");
+                let key = format!("{host}|{user}|{password}|{channel}|{rtsp_port}|{path}");
                 if self.netcams.get(&d.id).map_or(true, |n| n.key != key) {
                     if let Some(old) = self.netcams.remove(&d.id) {
                         old.stop.store(true, Ordering::Relaxed);
@@ -720,7 +749,7 @@ impl App {
                         }
                     };
                     netcam::spawn(
-                        netcam::CamConfig { video: video.clone(), hd: hd.clone(), still_ms: still_ms.clone(), host: host.clone(), user: user.clone(), password: password.clone(), channel: *channel, path: path.clone() },
+                        netcam::CamConfig { video: video.clone(), hd: hd.clone(), still_ms: still_ms.clone(), host: host.clone(), user: user.clone(), password: password.clone(), channel: *channel, rtsp_port: *rtsp_port, path: path.clone() },
                         inbox.clone(),
                         stop.clone(),
                         wake,

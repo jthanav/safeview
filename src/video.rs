@@ -74,10 +74,10 @@ fn enc(s: &str) -> String {
 }
 
 /// Hikvision live stream: channel 1 → 101 (main) / 102 (sub).
-pub fn live_url(host: &str, user: &str, pass: &str, channel: u32, hd: bool) -> String {
+pub fn live_url(host: &str, port: u16, user: &str, pass: &str, channel: u32, hd: bool) -> String {
     let stream = if hd { 1 } else { 2 };
     let auth = if user.is_empty() || crate::vault::is_sealed(pass) { String::new() } else { format!("{}:{}@", enc(user), enc(pass)) };
-    format!("rtsp://{auth}{}:{RTSP_PORT}/Streaming/Channels/{channel}0{stream}", bare_host(host))
+    format!("rtsp://{auth}{}:{port}/Streaming/Channels/{channel}0{stream}", bare_host(host))
 }
 
 pub fn ffmpeg_args(input: &str, hd: bool) -> Vec<String> {
@@ -206,10 +206,10 @@ mod tests {
     #[test]
     fn builds_hikvision_rtsp_url() {
         assert_eq!(
-            live_url("192.168.1.100", "cctvapi", "p@ss:1", 1, false),
+            live_url("192.168.1.100", 554, "cctvapi", "p@ss:1", 1, false),
             "rtsp://cctvapi:p%40ss%3A1@192.168.1.100:554/Streaming/Channels/102"
         );
-        assert_eq!(live_url("http://10.0.0.5:8080/", "a", "b", 12, true), "rtsp://a:b@10.0.0.5:554/Streaming/Channels/1201");
+        assert_eq!(live_url("http://10.0.0.5:8080/", 8554, "a", "b", 12, true), "rtsp://a:b@10.0.0.5:8554/Streaming/Channels/1201");
     }
 
     #[test]
@@ -258,12 +258,12 @@ mod rtsp_e2e {
 }
 
 /// Hikvision recording: channel 1 → track 101, from `start` (local time, written with a Z as the NVR expects).
-pub fn playback_url(host: &str, user: &str, pass: &str, channel: u32, start_lsec: i64) -> String {
+pub fn playback_url(host: &str, port: u16, user: &str, pass: &str, channel: u32, start_lsec: i64) -> String {
     let t = chrono::DateTime::from_timestamp(start_lsec, 0)
         .map(|d| d.naive_utc().format("%Y%m%dT%H%M%SZ").to_string())
         .unwrap_or_default();
     let auth = if user.is_empty() || crate::vault::is_sealed(pass) { String::new() } else { format!("{}:{}@", enc(user), enc(pass)) };
-    format!("rtsp://{auth}{}:{RTSP_PORT}/Streaming/tracks/{channel}01?starttime={t}", bare_host(host))
+    format!("rtsp://{auth}{}:{port}/Streaming/tracks/{channel}01?starttime={t}", bare_host(host))
 }
 
 /// The newest picture of a stream. Older ones are dropped, so nothing piles up while the window is not drawn.
@@ -415,7 +415,7 @@ mod playback_tests {
         // 2026-12-08 14:30:05 local
         let t = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap().and_hms_opt(14, 30, 5).unwrap().and_utc().timestamp();
         assert_eq!(
-            playback_url("192.168.1.100", "cctvapi", "pw", 1, t),
+            playback_url("192.168.1.100", 554, "cctvapi", "pw", 1, t),
             "rtsp://cctvapi:pw@192.168.1.100:554/Streaming/tracks/101?starttime=20261208T143005Z"
         );
     }
@@ -433,7 +433,8 @@ pub fn clip_cli(args: &[String]) -> Result<String, String> {
     let secs: u32 = get("--secs").unwrap_or_else(|| "60".into()).parse().map_err(|_| "--secs must be a number")?;
     let start = chrono::NaiveDateTime::parse_from_str(&from, "%Y-%m-%d %H:%M:%S").map_err(|_| "--from must look like 2026-12-09 10:30:00")?;
     let out = get("-o").unwrap_or_else(|| format!("clip_ch{ch}_{}.mp4", start.format("%Y%m%d_%H%M%S")));
-    let url = playback_url(&host, &user, &pass, ch, start.and_utc().timestamp());
+    let port: u16 = get("--rtsp-port").map_or(Ok(RTSP_PORT), |p| p.parse()).map_err(|_| "--rtsp-port must be a number")?;
+    let url = playback_url(&host, port, &user, &pass, ch, start.and_utc().timestamp());
     save_clip(&url, secs, std::path::Path::new(&out))?;
     Ok(out)
 }
@@ -502,12 +503,12 @@ mod clip_tests {
 
     #[test]
     fn password_never_shows_in_errors() {
-        let url = playback_url("192.168.1.100", "cctvapi", "p@ss", 1, 0);
+        let url = playback_url("192.168.1.100", 554, "cctvapi", "p@ss", 1, 0);
         let e = recording_error(format!("Error opening input file {url}.").as_bytes(), &url);
         assert!(!e.contains("p%40ss") && !e.contains("cctvapi"), "{e}");
         assert!(e.contains("192.168.1.100"));
         assert_eq!(recording_error(b"method DESCRIBE failed: 401 Unauthorized", &url), "Wrong user name or password.");
-        let url = playback_url("192.168.1.100", "cctvapi", "p", 4, 0);
+        let url = playback_url("192.168.1.100", 554, "cctvapi", "p", 4, 0);
         let e = recording_error(format!("Connection refused\nError opening input file {url}.").as_bytes(), &url);
         assert!(e.contains("did not answer"), "{e}");
     }

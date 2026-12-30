@@ -1,6 +1,10 @@
 //! Pop-up windows: add a device, device settings, alarm hub zones, clear messages.
 use super::*;
 
+fn read_port(s: &str) -> Result<u16, String> {
+    s.trim().parse().ok().filter(|p| *p > 0).ok_or_else(|| "The video port must be a number from 1 to 65535. It is normally 554.".into())
+}
+
 impl App {
     pub(super) fn ui_dialogs(&mut self, ctx: &egui::Context) {
         self.ui_add_device(ctx);
@@ -93,6 +97,9 @@ impl App {
                     ui.label("Channel");
                     ui.add(TextEdit::singleline(&mut f.channel).desired_width(60.0));
                     ui.end_row();
+                    ui.label("Video port");
+                    ui.add(TextEdit::singleline(&mut f.rtsp_port).desired_width(60.0)).on_hover_text("RTSP port of the recorder, normally 554");
+                    ui.end_row();
                     ui.label("Picture path");
                     ui.add(TextEdit::singleline(&mut f.path));
                     ui.end_row();
@@ -108,6 +115,9 @@ impl App {
                     f.scanning = None;
                     match r {
                         Ok(info) => {
+                            if let Some(p) = info.rtsp_port {
+                                f.rtsp_port = p.to_string();
+                            }
                             f.picks = vec![true; info.channels.len()];
                             if f.name.trim().is_empty() {
                                 f.name = if info.name.is_empty() { "NVR".into() } else { info.name.clone() };
@@ -157,6 +167,14 @@ impl App {
             }
             if !f.error.is_empty() {
                 ui.label(RichText::new(&f.error).color(BAD));
+                let print = netcam::offered(&crate::video::bare_host(&f.host)).filter(|_| f.by_ip && f.host.trim().starts_with("https://"));
+                if let Some(print) = print {
+                    ui.label(RichText::new(format!("Fingerprint (SHA-256) {}… Trust it only on the shop's own network.", short_print(&print))).size(12.0).color(MUTED));
+                    if ui.button("Trust this recorder").clicked() {
+                        self.trust_recorder(&f.host);
+                        f.error = "Trusted. Press Find cameras again.".into();
+                    }
+                }
             }
             ui.add_space(4.0);
             if ui.add(primary("Add").min_size(vec2(90.0, 30.0))).clicked() {
@@ -198,11 +216,12 @@ impl App {
                 return Err("Please enter the camera's address.".into());
             }
             let channel = f.channel.trim().parse::<u32>().map_err(|_| "The channel must be a number.".to_string())?;
+            let rtsp_port = read_port(&f.rtsp_port)?;
             Device {
                 id,
                 name: name.into(),
                 serial: format!("IP{id:07}"),
-                kind: DeviceKind::NetCamera { host: f.host.trim().into(), user: f.user.clone(), password: f.pass.clone(), channel, path: f.path.clone() },
+                kind: DeviceKind::NetCamera { host: f.host.trim().into(), user: f.user.clone(), password: f.pass.clone(), channel, rtsp_port, path: f.path.clone() },
                 favorite: false,
                 notify: true,
             }
@@ -219,6 +238,7 @@ impl App {
         let info = f.found.as_ref().ok_or("Please find the cameras first.")?;
         let host = f.host.trim().to_string();
         let prefix = f.name.trim();
+        let rtsp_port = read_port(&f.rtsp_port)?;
         let mut added = 0;
         for (c, _) in info.channels.iter().zip(&f.picks).filter(|(_, p)| **p) {
             let exists = self.saved.devices.iter().any(|d| {
@@ -234,7 +254,7 @@ impl App {
                 id,
                 name,
                 serial: format!("IP{id:07}"),
-                kind: DeviceKind::NetCamera { host: host.clone(), user: f.user.clone(), password: f.pass.clone(), channel: c.id, path: f.path.clone() },
+                kind: DeviceKind::NetCamera { host: host.clone(), user: f.user.clone(), password: f.pass.clone(), channel: c.id, rtsp_port, path: f.path.clone() },
                 favorite: false,
                 notify: true,
             });
@@ -279,7 +299,7 @@ impl App {
                     });
                     ui.end_row();
                 }
-                if let Some((host, user, pass, ch, path)) = &mut f.net {
+                if let Some((host, user, pass, ch, path, port)) = &mut f.net {
                     ui.label("Address");
                     ui.text_edit_singleline(host);
                     ui.end_row();
@@ -291,6 +311,9 @@ impl App {
                     ui.end_row();
                     ui.label("Channel");
                     ui.text_edit_singleline(ch);
+                    ui.end_row();
+                    ui.label("Video port");
+                    ui.text_edit_singleline(port).on_hover_text("RTSP port of the recorder, normally 554");
                     ui.end_row();
                     ui.label("Picture path");
                     ui.text_edit_singleline(path);
@@ -305,21 +328,24 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.add(primary("Save")).clicked() {
                     let ch = f.net.as_ref().map(|n| n.3.trim().parse::<u32>());
+                    let port = f.net.as_ref().map(|n| read_port(&n.5));
                     if f.name.trim().is_empty() {
                         f.error = "Please enter a name.".into();
                     } else if matches!(ch, Some(Err(_))) {
                         f.error = "The channel must be a number.".into();
+                    } else if let Some(Err(e)) = &port {
+                        f.error = e.clone();
                     } else if let Some(d) = self.saved.devices.iter_mut().find(|d| d.id == f.id) {
                         d.name = f.name.trim().to_string();
                         d.notify = f.notify;
                         d.favorite = f.favorite;
-                        if let (Some((host, user, pass, _, path)), Some(Ok(channel))) = (&f.net, ch) {
+                        if let (Some((host, user, pass, _, path, _)), Some(Ok(channel)), Some(Ok(rtsp_port))) = (&f.net, ch, port) {
                             // An unreadable password shows as empty; keep it unless a new one was typed.
                             let password = match &d.kind {
                                 DeviceKind::NetCamera { password, .. } if pass.is_empty() && crate::vault::is_sealed(password) => password.clone(),
                                 _ => pass.clone(),
                             };
-                            d.kind = DeviceKind::NetCamera { host: host.trim().into(), user: user.clone(), password, channel, path: path.clone() };
+                            d.kind = DeviceKind::NetCamera { host: host.trim().into(), user: user.clone(), password, channel, rtsp_port, path: path.clone() };
                         }
                         self.saved.places.entry(f.id).or_default().zone = f.zone.trim().to_string();
                         netcam::try_sign_in_again();
