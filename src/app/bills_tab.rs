@@ -2,6 +2,8 @@
 use super::*;
 use crate::bills::{self, Bill, Check, CheckKind, Load};
 
+const TYPING_PAUSE: f64 = 0.35;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum BillView {
     All,
@@ -28,13 +30,38 @@ pub(super) struct BillsState {
     pub loading: Option<BillSlot>,
     pub loaded_once: bool,
     pub cam: Option<u32>,
+    /// When to ask CC.OS for what was typed.
+    ask_at: Option<f64>,
+    /// What the rows on the screen answer.
+    asked: Option<(BillView, String, String)>,
+    /// The day it was when `date` was last looked at.
+    today: String,
+}
+
+fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
+impl BillsState {
+    /// The shop leaves Vigil open overnight: a list that shows today goes on to the new day.
+    fn new_day(&mut self, today: String) -> bool {
+        let follow = self.today != today && self.date == self.today;
+        if follow {
+            self.date = today.clone();
+        }
+        self.today = today;
+        follow
+    }
 }
 
 impl Default for BillsState {
     fn default() -> Self {
         BillsState {
             view: BillView::All,
-            date: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            date: today(),
+            today: today(),
+            ask_at: None,
+            asked: None,
             q: String::new(),
             list: Vec::new(),
             checks: Vec::new(),
@@ -83,16 +110,26 @@ impl App {
                 BillView::Loads if bills::is_doc_no(&q) => bills::find_loads(&c, &q).map(Fetched::Loads),
                 BillView::Loads => bills::fetch_loads(&c, &date, &q).map(Fetched::Loads),
             };
-            *out.lock().unwrap() = Some(r);
+            *crate::video::lock(&out) = Some(r);
             ctx.request_repaint();
         });
+        // Rows of another day or search must not stand under the new one.
+        let asked = Some((self.bills.view, self.bills.date.clone(), self.bills.q.clone()));
+        if self.bills.asked != asked {
+            self.bills.asked = asked;
+            self.bills.list.clear();
+            self.bills.checks.clear();
+            self.bills.loads.clear();
+        }
+        self.bills.error.clear();
+        self.bills.ask_at = None;
         self.bills.loading = Some(slot);
         self.bills.loaded_once = true;
     }
 
     pub(super) fn ui_bills(&mut self, ui: &mut Ui) {
         if let Some(slot) = self.bills.loading.clone() {
-            if let Some(r) = slot.lock().unwrap().take() {
+            if let Some(r) = crate::video::lock(&slot).take() {
                 self.bills.loading = None;
                 match r {
                     Ok(l) => {
@@ -106,6 +143,12 @@ impl App {
                     Err(e) => self.bills.error = e,
                 }
             }
+        }
+        if self.bills.new_day(today()) {
+            self.bills.loaded_once = false;
+        }
+        if self.bills.ask_at.is_some_and(|t| self.now >= t) {
+            self.bills_load(ui.ctx());
         }
         if !self.bills.loaded_once && !self.saved.ccos.token.is_empty() {
             self.bills_load(ui.ctx());
@@ -148,23 +191,25 @@ impl App {
                 reload = true;
             }
             if ui.small_button("Today").clicked() {
-                self.bills.date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                self.bills.date = today();
                 reload = true;
             }
             ui.add_space(8.0);
             if self.bills.view != BillView::Checks {
                 let r = ui.add(TextEdit::singleline(&mut self.bills.q).hint_text("Bill no. or customer").desired_width(180.0));
                 if r.changed() {
-                    reload = true;
+                    // Ask once the typing pauses, not for every letter.
+                    self.bills.ask_at = Some(self.now + TYPING_PAUSE);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(TYPING_PAUSE));
                 }
             }
             if ui.button("⟳ Refresh").clicked() {
                 reload = true;
             }
-            if self.bills.loading.is_some() {
+            if self.bills.loading.is_some() || self.bills.ask_at.is_some() {
                 ui.spinner();
             }
-            if reload {
+            if reload && !self.saved.ccos.token.is_empty() {
                 self.bills_load(ui.ctx());
             }
         });
@@ -411,6 +456,18 @@ fn goods_line(i: &bills::LoadItem) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_list_follows_today_past_midnight() {
+        let mut b = super::BillsState { date: "2026-12-29".into(), today: "2026-12-29".into(), ..Default::default() };
+        assert!(!b.new_day("2026-12-29".into()));
+        assert!(b.new_day("2026-12-30".into()));
+        assert_eq!(b.date, "2026-12-30");
+        // A day that was picked stays.
+        b.date = "2026-12-01".into();
+        assert!(!b.new_day("2026-12-31".into()));
+        assert_eq!(b.date, "2026-12-01");
+    }
+
     #[test]
     fn formats_money_and_dates() {
         assert_eq!(super::money(1234567.5), "1,234,567.50");

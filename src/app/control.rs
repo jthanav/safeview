@@ -6,14 +6,27 @@ use serde_json::{json, Value};
 impl App {
     pub(super) fn handle_control(&mut self, ctx: &egui::Context) {
         while let Some(r) = self.control.as_ref().and_then(|c| c.rx.try_recv().ok()) {
+            // Coming to the front shows nothing that the lock hides.
+            if let Order::Front { map } = r.order {
+                if let Some(map) = map.filter(|_| !self.lock.locked) {
+                    self.open_map_file(&map);
+                }
+                self.come_to_front(ctx);
+                let _ = r.reply.send(Ok(json!({})));
+                continue;
+            }
             let to_front = matches!(r.order, Order::Open { .. } | Order::Show { .. } | Order::Play { .. });
             let answer = if self.lock.locked { Err(crate::control::LOCKED.to_string()) } else { self.carry_out(r.order) };
             if to_front && answer.is_ok() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.come_to_front(ctx);
             }
             let _ = r.reply.send(answer);
         }
+    }
+
+    fn come_to_front(&self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     fn need_camera(&self, id: u32) -> Result<&Device, String> {
@@ -29,7 +42,7 @@ impl App {
 
     fn carry_out(&mut self, order: Order) -> Result<Value, String> {
         match order {
-            Order::State => {}
+            Order::State | Order::Front { .. } => {}
             Order::Open { screen } => {
                 self.tab = match screen {
                     Screen::Map => Tab::Map,
@@ -76,7 +89,8 @@ impl App {
                 self.go_to(self.pb_time + secs as f64);
             }
             Order::Speed { speed } => {
-                if !self.need_playback()?.is_demo() && speed != 1.0 {
+                self.need_playback()?;
+                if self.pb_shows_recorder() && speed != 1.0 {
                     return Err("Recordings from the NVR play at normal speed only.".into());
                 }
                 self.pb_speed = SPEEDS.iter().position(|s| s.0 == speed).ok_or("The speed can be 0.125, 0.25, 0.5, 1, 2, 4 or 8.")?;

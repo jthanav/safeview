@@ -1,6 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-use safeview::{app, video};
+use safeview::{app, control, video};
 use std::path::PathBuf;
 
 fn window_icon() -> egui::IconData {
@@ -34,6 +34,10 @@ fn main() -> eframe::Result<()> {
         .position(|a| a == "--screenshot")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
+
+    if screenshot.is_none() && control::hand_over(app::map_argument()) {
+        return Ok(());
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Vigil")

@@ -11,6 +11,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const ANSWER_WAIT: Duration = Duration::from_secs(8);
+/// A window that hangs must not keep a new one from opening.
+const HAND_OVER_WAIT: Duration = Duration::from_secs(3);
 const LAUNCH_WAIT: Duration = Duration::from_secs(20);
 /// The app's answer to every order while it waits for the lock code.
 pub const LOCKED: &str = "Vigil is locked. Open the app and type the lock code first.";
@@ -20,11 +22,15 @@ const MAX_LINE: u64 = 64 * 1024;
 #[serde(rename_all = "lowercase")]
 pub enum Screen {
     Map,
+    /// The menu calls it Cameras.
+    #[serde(alias = "cameras")]
     Home,
     Live,
     Playback,
     Bills,
     Messages,
+    /// The menu calls it Settings.
+    #[serde(alias = "settings")]
     Me,
 }
 
@@ -33,6 +39,8 @@ pub enum Screen {
 #[serde(tag = "do", rename_all = "lowercase")]
 pub enum Order {
     State,
+    /// Vigil was started a second time: come to the front, and take in the map file it was given.
+    Front { map: Option<PathBuf> },
     Open { screen: Screen },
     Show { cameras: Vec<u32>, hd: Option<bool> },
     Play { camera: u32, at: i64 },
@@ -155,11 +163,11 @@ pub enum SendError {
     Failed(String),
 }
 
-fn deliver(c: &Contact, order: &Order) -> Result<Value, SendError> {
+fn deliver(c: &Contact, order: &Order, wait: Duration) -> Result<Value, SendError> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, c.port));
     let s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|_| SendError::NotOpen)?;
     let lost = |_| SendError::Failed("The app closed the connection without answering.".into());
-    let _ = s.set_read_timeout(Some(ANSWER_WAIT + Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(wait));
     let letter = serde_json::to_string(&Letter { key: c.key.clone(), order: order.clone() }).map_err(|e| SendError::Failed(e.to_string()))?;
     writeln!(&s, "{letter}").map_err(lost)?;
     let mut line = String::new();
@@ -173,7 +181,14 @@ fn deliver(c: &Contact, order: &Order) -> Result<Value, SendError> {
 
 /// Gives the order to the open app.
 pub fn send(order: &Order) -> Result<Value, SendError> {
-    deliver(&read_contact().ok_or(SendError::NotOpen)?, order)
+    deliver(&read_contact().ok_or(SendError::NotOpen)?, order, ANSWER_WAIT + Duration::from_secs(2))
+}
+
+/// Two open windows would write over each other's settings, so a second start only brings the
+/// first window to the front. False = no window answered; go on and open one.
+pub fn hand_over(map: Option<PathBuf>) -> bool {
+    let map = map.map(|m| std::path::absolute(&m).unwrap_or(m));
+    read_contact().is_some_and(|c| deliver(&c, &Order::Front { map }, HAND_OVER_WAIT).is_ok())
 }
 
 /// Gives the order to the app, opening the app first when it is closed.
@@ -245,15 +260,15 @@ mod tests {
             r.reply.send(Ok(json!({ "playing": true }))).unwrap();
             rx.recv().unwrap().reply.send(Err("No such camera.".into())).unwrap();
         });
-        assert_eq!(deliver(&c, &Order::Play { camera: 7, at: 1000 }).unwrap(), json!({ "playing": true }));
-        assert_eq!(deliver(&c, &Order::Pause), Err(SendError::Failed("No such camera.".into())));
+        assert_eq!(deliver(&c, &Order::Play { camera: 7, at: 1000 }, ANSWER_WAIT).unwrap(), json!({ "playing": true }));
+        assert_eq!(deliver(&c, &Order::Pause, ANSWER_WAIT), Err(SendError::Failed("No such camera.".into())));
     }
 
     #[test]
     fn wrong_key_and_web_requests_are_refused() {
         let (mut c, rx) = pair();
         c.key = "guess".into();
-        assert_eq!(deliver(&c, &Order::State), Err(SendError::Failed("Not allowed.".into())));
+        assert_eq!(deliver(&c, &Order::State, ANSWER_WAIT), Err(SendError::Failed("Not allowed.".into())));
         let mut s = TcpStream::connect((Ipv4Addr::LOCALHOST, c.port)).unwrap();
         s.write_all(b"POST / HTTP/1.1\r\n\r\n").unwrap();
         let mut line = String::new();

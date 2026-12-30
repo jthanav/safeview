@@ -260,13 +260,12 @@ pub fn snapshot(args: &Value) -> Result<Picture, Fail> {
     let at = text(args, "at").map(|t| past_time(&t)).transpose()?;
     let when = at.unwrap_or_else(now);
     let jpeg = match (&d.kind, at) {
-        (DeviceKind::NetCamera { host, user, password, channel, path }, None) => {
-            let agent = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(4)).timeout(Duration::from_secs(10)).build();
-            let b = netcam::get_bytes(&agent, &netcam::snapshot_url(host, path, *channel), user, password, 1)?;
+        (DeviceKind::NetCamera { host, user, password, channel, path, .. }, None) => {
+            let b = netcam::Session::new(Duration::from_secs(4), Duration::from_secs(10), user, password).get(&netcam::snapshot_url(host, path, *channel))?;
             image::guess_format(&b).map_err(|_| Fail::from("The camera did not send a picture.".to_string()))?;
             b
         }
-        (DeviceKind::NetCamera { host, user, password, channel, .. }, Some(t)) => video::recorded_picture(&video::playback_url(host, user, password, *channel, t))?,
+        (DeviceKind::NetCamera { host, user, password, channel, rtsp_port, .. }, Some(t)) => video::recorded_picture(&video::playback_url(host, *rtsp_port, user, password, *channel, t))?,
         _ => {
             if !scene::has_recording(d.seed(), d.scene(), when as f64) && at.is_some() {
                 return Err(no_data("No recording at that time."));
@@ -458,7 +457,7 @@ pub fn clip(args: &Value, out: Option<&str>, max_secs: u32) -> Result<Clip, Fail
     let spot = find_spot(args, "from")?;
     // A bill clip runs from before the bill to a minute after it.
     let secs = secs(args, (DEFAULT_CLIP_SECS + spot.before as u32).min(max_secs), max_secs)?;
-    let DeviceKind::NetCamera { host, user, password, channel, .. } = &spot.camera.kind else {
+    let DeviceKind::NetCamera { host, user, password, channel, rtsp_port, .. } = &spot.camera.kind else {
         return Err(usage(format!("{} is a demo camera; clips need a camera on the NVR.", spot.camera.name)));
     };
     if spot.at + secs as i64 > now() {
@@ -469,7 +468,7 @@ pub fn clip(args: &Value, out: Option<&str>, max_secs: u32) -> Result<Clip, Fail
     if let Some(b) = spot.bill {
         about["bill"] = b;
     }
-    Ok(Clip { url: video::playback_url(host, user, password, *channel, spot.at), secs, path, about })
+    Ok(Clip { url: video::playback_url(host, *rtsp_port, user, password, *channel, spot.at), secs, path, about })
 }
 
 impl Clip {
@@ -551,7 +550,7 @@ pub fn player(args: &Value) -> Answer {
 
 pub fn open(args: &Value) -> Answer {
     let name = text(args, "screen").unwrap_or_else(|| "home".into()).to_lowercase();
-    let screen: Screen = serde_json::from_value(json!(name)).map_err(|_| usage("The screen is map, home, live, playback, bills, messages or me."))?;
+    let screen: Screen = serde_json::from_value(json!(name)).map_err(|_| usage("The screen is map, live, playback, bills, messages, cameras or settings."))?;
     tell(Order::Open { screen })
 }
 
@@ -588,7 +587,7 @@ mod tests {
     }
 
     fn cam(id: u32, name: &str, channel: u32) -> Device {
-        let kind = DeviceKind::NetCamera { host: "192.168.1.100".into(), user: "u".into(), password: "topsecret".into(), channel, path: String::new() };
+        let kind = DeviceKind::NetCamera { host: "192.168.1.100".into(), user: "u".into(), password: "topsecret".into(), channel, rtsp_port: 554, path: String::new() };
         Device { id, name: name.into(), serial: String::new(), kind, favorite: false, notify: true }
     }
 
@@ -627,6 +626,13 @@ mod tests {
         assert_eq!(pick_bill(vec![b("1CS-12")], "12", "d").unwrap().id, "1CS-12");
         assert_eq!(pick_bill(vec![b("1CS-1"), b("1CS-2")], "1CS", "d").unwrap_err().code, CODE_USAGE);
         assert_eq!(pick_bill(vec![], "1CS", "d").unwrap_err().code, CODE_NO_DATA);
+    }
+
+    #[test]
+    fn screens_go_by_their_menu_names_too() {
+        let screen = |n: &str| serde_json::from_value::<Screen>(json!(n)).ok();
+        assert_eq!((screen("settings"), screen("me")), (Some(Screen::Me), Some(Screen::Me)));
+        assert_eq!((screen("cameras"), screen("home"), screen("x")), (Some(Screen::Home), Some(Screen::Home), None));
     }
 
     #[test]

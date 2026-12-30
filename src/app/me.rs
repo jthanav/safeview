@@ -25,7 +25,7 @@ impl App {
         let mut files: Vec<PathBuf> = std::fs::read_dir(album_dir())
             .map(|rd| {
                 rd.filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("png" | "gif" | "jpg")))
+                    .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("png" | "gif" | "jpg" | "mp4")))
                     .collect()
             })
             .unwrap_or_default();
@@ -165,8 +165,14 @@ impl App {
                     ui.label(RichText::new("Captures and recordings from live view and playback appear here.").color(MUTED));
                 }
                 ui.horizontal_wrapped(|ui| {
+                    // One picture per redraw: 48 at once would freeze the window for a while.
+                    let mut opened = false;
                     for f in files.iter().take(48) {
-                        if !self.album_thumbs.contains_key(f) {
+                        if opened && !self.album_thumbs.contains_key(f) {
+                            ctx.request_repaint();
+                        }
+                        if !opened && !self.album_thumbs.contains_key(f) {
+                            opened = true;
                             let t = image::open(f).ok().map(|img| {
                                 let img = img.thumbnail(320, 180).to_rgba8();
                                 let ci = ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
@@ -177,8 +183,8 @@ impl App {
                         ui.vertical(|ui| {
                             let (r, resp) = ui.allocate_exact_size(vec2(176.0, 99.0), Sense::click());
                             let t = self.album_thumbs.get(f).cloned().flatten();
-                            self.paint_video(ui, r, t.as_ref(), full_uv(), "?");
-                            if f.extension().map_or(false, |e| e == "gif") {
+                            self.paint_video(ui, r, t.as_ref(), full_uv(), "");
+                            if f.extension().map_or(false, |e| e == "gif" || e == "mp4") {
                                 ui.painter().text(r.left_top() + vec2(6.0, 4.0), Align2::LEFT_TOP, "▶ Video", FontId::proportional(11.0), Color32::WHITE);
                             }
                             let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();

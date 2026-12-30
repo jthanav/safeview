@@ -9,114 +9,226 @@ fn filter_ok(f: u8, k: EventKind) -> bool {
     }
 }
 
-impl App {
-    pub(super) fn update_playback(&mut self, ctx: &egui::Context, dt: f64) {
-        let sel_net = self.pb_cams[self.pb_sel].and_then(|id| self.device(id)).map_or(false, |d| matches!(d.kind, DeviceKind::NetCamera { .. }));
-        if self.pb_playing {
-            // NVR recordings play at normal speed.
-            let rate = if sel_net { 1.0 } else { SPEEDS[self.pb_speed].0 };
-            self.pb_time += dt * rate;
-            if self.pb_time >= self.now {
-                self.pb_time = self.now;
-                self.pb_playing = false;
-                self.toast("Reached the current time.", MUTED);
-            }
-            // Jump over gaps in the selected window's recording.
-            if let Some(d) = self.pb_cams[self.pb_sel].and_then(|id| self.device(id)).filter(|d| d.is_demo()).cloned() {
-                let day = (self.pb_time / 86400.0).floor() as i64;
-                let sod = self.pb_time - day as f64 * 86400.0;
-                let plan = day_plan(d.seed(), d.scene(), day);
-                if !recorded_at(&plan, sod) {
-                    match plan.segments.iter().find(|s| s.0 as f64 > sod) {
-                        Some(s) => self.pb_time = (day * 86400 + s.0) as f64,
-                        None => {
-                            self.pb_time = ((day + 1) * 86400) as f64;
-                            if self.pb_time >= self.now {
-                                self.pb_time = self.now;
-                                self.pb_playing = false;
-                                self.toast("Playback finished.", MUTED);
-                            }
-                        }
-                    }
-                }
-            }
+/// A recording on its way or on the screen in one playback window.
+pub(super) struct PbNet {
+    dev: u32,
+    hd: bool,
+    /// Time of the recording asked for; streams start at whole seconds.
+    from: f64,
+    /// Time of the picture on the screen.
+    at: f64,
+    state: PbState,
+    bg: Option<crate::video::Background>,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+enum PbState {
+    /// Nothing from `from` has arrived yet. A picture still on the screen is from before.
+    Loading,
+    Running,
+    /// Paused, or the recording ended: the last picture stays.
+    Still,
+    Failed(String),
+}
+
+/// What a window has to do next.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Step {
+    Keep,
+    /// Ask the recorder for the time of the player.
+    Start,
+    /// Hang up; the last picture stays.
+    Hold,
+}
+
+impl PbNet {
+    fn step(&self, playing: bool, resumed: bool) -> Step {
+        match self.state {
+            PbState::Loading if self.bg.is_none() => Step::Start,
+            PbState::Running if !playing => Step::Hold,
+            PbState::Still if playing => Step::Start,
+            PbState::Failed(_) if resumed => Step::Start,
+            _ => Step::Keep,
         }
-        self.update_playback_net(ctx);
-        if self.tab != Tab::Playback || self.now - self.pb_last_render < LIVE_FRAME_INTERVAL {
+    }
+
+    fn hold(&mut self) {
+        self.bg = None;
+        if self.state == PbState::Running {
+            self.state = PbState::Still;
+        }
+    }
+
+    /// The picture on the screen is from `at`.
+    fn has_picture(&self) -> bool {
+        matches!(self.state, PbState::Running | PbState::Still)
+    }
+}
+
+/// Recorders write the last seconds late.
+const NET_DELAY: f64 = 10.0;
+/// While the time is being moved, wait this long for it to come to rest: every try is a new connection.
+const SETTLE: f64 = 0.15;
+const LOADING: &str = "Loading…";
+
+impl App {
+    fn is_net(&self, w: usize) -> bool {
+        w < self.pb_layout && self.pb_cams[w].and_then(|id| self.device(id)).is_some_and(|d| matches!(d.kind, DeviceKind::NetCamera { .. }))
+    }
+
+    /// Recorders send at normal speed only, and all windows share one speed.
+    pub(super) fn pb_shows_recorder(&self) -> bool {
+        (0..self.pb_layout).any(|w| self.is_net(w))
+    }
+
+    pub(super) fn pb_loading(&self) -> bool {
+        (0..self.pb_layout).any(|w| self.is_net(w) && self.pb_net[w].as_ref().is_none_or(|p| p.state == PbState::Loading))
+    }
+
+    /// Time of the picture in this window; None while it shows nothing of that time.
+    fn pb_picture_time(&self, w: usize) -> Option<f64> {
+        self.pb_img[w].as_ref()?;
+        if !self.is_net(w) {
+            return Some(self.pb_time);
+        }
+        self.pb_net[w].as_ref().filter(|p| p.has_picture()).map(|p| p.at)
+    }
+
+    pub(super) fn update_playback(&mut self, ctx: &egui::Context, dt: f64) {
+        if self.tab != Tab::Playback || self.lock.locked {
+            // Nobody is watching: no connections, and the time stands still.
+            self.pb_net.iter_mut().flatten().for_each(PbNet::hold);
+            self.pb_ran = false;
+            return;
+        }
+        let moved = (self.pb_time - self.pb_clock).abs() > 0.01;
+        let resumed = self.pb_playing && !self.pb_ran;
+        // A recorder camera in the selected window sets the time itself, by the pictures that arrive.
+        if self.pb_playing && !self.is_net(self.pb_sel) {
+            self.run_clock(dt);
+        }
+        self.update_playback_net(ctx, moved, resumed);
+        self.pb_clock = self.pb_time;
+        self.pb_ran = self.pb_playing;
+        if self.now - self.pb_last_render < LIVE_FRAME_INTERVAL {
             return;
         }
         self.pb_last_render = self.now;
         let size = if self.hd { HD_SIZE } else { BASIC_SIZE };
         let oldest = ((self.now / 86400.0).floor() as i64 - RECORDING_DAYS + 1) as f64 * 86400.0;
         for w in 0..MAX_PLAYBACK_WINDOWS {
-            let d = if w < self.pb_layout { self.pb_cams[w].and_then(|id| self.device(id)).cloned() } else { None };
-            let img = match d {
-                Some(d) if d.is_demo() && self.pb_time >= oldest && scene::has_recording(d.seed(), d.scene(), self.pb_time) => {
-                    Some(Arc::new(self.render_cam(&d, self.pb_time, size)))
-                }
-                // Drawn by update_playback_net.
-                Some(d) if matches!(d.kind, DeviceKind::NetCamera { .. }) => continue,
-                _ => None,
-            };
-            match (&img, &mut self.pb_tex[w]) {
-                (Some(i), Some(t)) => t.set(i.clone(), TextureOptions::LINEAR),
-                (Some(i), slot @ None) => *slot = Some(ctx.load_texture(format!("pb{w}"), i.clone(), TextureOptions::LINEAR)),
-                (None, slot) => *slot = None,
+            // Drawn by update_playback_net.
+            if self.is_net(w) {
+                continue;
             }
-            self.pb_img[w] = img;
+            let d = if w < self.pb_layout { self.pb_cams[w].and_then(|id| self.device(id)).cloned() } else { None };
+            let img = d
+                .filter(|d| d.is_demo() && self.pb_time >= oldest && scene::has_recording(d.seed(), d.scene(), self.pb_time))
+                .map(|d| Arc::new(self.render_cam(&d, self.pb_time, size)));
+            self.set_pb_picture(ctx, w, img);
         }
     }
 
-    /// Keeps one NVR recording stream per window in step with the playback time.
-    fn update_playback_net(&mut self, ctx: &egui::Context) {
+    fn set_pb_picture(&mut self, ctx: &egui::Context, w: usize, img: Option<Arc<ColorImage>>) {
+        match (&img, &mut self.pb_tex[w]) {
+            (Some(i), Some(t)) => t.set(i.clone(), TextureOptions::LINEAR),
+            (Some(i), slot @ None) => *slot = Some(ctx.load_texture(format!("pb{w}"), i.clone(), TextureOptions::LINEAR)),
+            (None, slot) => *slot = None,
+        }
+        self.pb_img[w] = img;
+    }
+
+    fn run_clock(&mut self, dt: f64) {
+        self.pb_time += dt * if self.pb_shows_recorder() { 1.0 } else { SPEEDS[self.pb_speed].0 };
+        if self.pb_time >= self.now {
+            self.pb_time = self.now;
+            self.pb_playing = false;
+            self.toast("Reached the current time.", MUTED);
+        }
+        // Jump over gaps in the selected window's recording.
+        let Some(d) = self.pb_cams[self.pb_sel].and_then(|id| self.device(id)).filter(|d| d.is_demo()).cloned() else { return };
+        let day = (self.pb_time / 86400.0).floor() as i64;
+        let sod = self.pb_time - day as f64 * 86400.0;
+        let plan = day_plan(d.seed(), d.scene(), day);
+        if recorded_at(&plan, sod) {
+            return;
+        }
+        match plan.segments.iter().find(|s| s.0 as f64 > sod) {
+            Some(s) => self.pb_time = (day * 86400 + s.0) as f64,
+            None => self.pb_time = ((day + 1) * 86400) as f64,
+        }
+        if self.pb_time >= self.now {
+            self.pb_time = self.now;
+            self.pb_playing = false;
+            self.toast("Playback finished.", MUTED);
+        }
+    }
+
+    /// Keeps one recorder stream per window going from the time of the player.
+    fn update_playback_net(&mut self, ctx: &egui::Context, moved: bool, resumed: bool) {
+        if moved {
+            // A single jump starts at once; a row of them waits for the last one.
+            let again = self.pb_dragging || self.now - self.pb_moved.0 < 0.5;
+            self.pb_moved = (self.now, if again { self.now + SETTLE } else { self.now });
+        }
+        let settled = !self.pb_dragging && self.now >= self.pb_moved.1;
         for w in 0..MAX_PLAYBACK_WINDOWS {
-            let dev = if self.tab == Tab::Playback && w < self.pb_layout { self.pb_cams[w].and_then(|id| self.device(id)).cloned() } else { None };
-            let Some(DeviceKind::NetCamera { host, user, password, channel, .. }) = dev.as_ref().map(|d| d.kind.clone()) else {
+            let dev = if self.is_net(w) { self.pb_cams[w].and_then(|id| self.device(id)).cloned() } else { None };
+            let Some(Device { id, kind: DeviceKind::NetCamera { host, user, password, channel, rtsp_port, .. }, .. }) = dev else {
                 self.pb_net[w] = None;
                 continue;
             };
-            let id = dev.as_ref().map(|d| d.id).unwrap_or(0);
-            let restart = match &self.pb_net[w] {
-                None => true,
-                Some(p) if p.dev != id || p.hd != self.hd => true,
-                Some(p) if self.pb_playing => p.single || (p.from + (self.now - p.began) - self.pb_time).abs() > 3.0,
-                Some(p) => !p.single || (p.from - self.pb_time).abs() > 0.5,
-            };
-            if restart {
-                if self.pb_time >= self.now - 2.0 {
-                    self.pb_net[w] = None;
-                    continue;
-                }
-                let url = crate::video::playback_url(&host, &user, &password, channel, self.pb_time as i64);
-                let single = !self.pb_playing;
-                self.pb_net[w] = Some(PbNet {
-                    dev: id,
-                    hd: self.hd,
-                    from: self.pb_time,
-                    began: self.now,
-                    single,
-                    bg: crate::video::Background::start(url, self.hd, if single { Some(1) } else { None }),
-                });
+            let known = self.pb_net[w].as_ref().map(|p| (p.dev, p.hd));
+            if known.map(|k| k.0) != Some(id) {
+                // Never another camera's picture under this name.
+                self.set_pb_picture(ctx, w, None);
             }
-            let Some(p) = &self.pb_net[w] else { continue };
-            let mut newest = None;
-            let mut err = None;
-            while let Ok(r) = p.bg.rx.try_recv() {
-                match r {
-                    Ok(img) => newest = Some(img),
-                    Err(e) => err = Some(e),
+            if moved || known != Some((id, self.hd)) {
+                // This also ends the stream of the time before.
+                self.pb_net[w] = Some(PbNet { dev: id, hd: self.hd, from: self.pb_time, at: self.pb_time, state: PbState::Loading, bg: None });
+            }
+            let (playing, selected) = (self.pb_playing, w == self.pb_sel);
+            let Some(p) = &mut self.pb_net[w] else { continue };
+            match p.step(playing, resumed) {
+                Step::Hold => p.hold(),
+                Step::Start if settled => {
+                    p.from = self.pb_time.min(self.now - NET_DELAY).floor();
+                    p.state = PbState::Loading;
+                    p.bg = Some(crate::video::Background::start(crate::video::playback_url(&host, rtsp_port, &user, &password, channel, p.from as i64), self.hd));
+                }
+                _ => {}
+            }
+            let Some(news) = p.bg.as_ref().map(|b| b.news()) else { continue };
+            let mut say = None;
+            let mut picture = None;
+            if let Some((img, after)) = news.picture {
+                p.at = p.from + after;
+                p.state = PbState::Running;
+                picture = Some(Arc::new(img));
+            }
+            if let Some(end) = news.ended {
+                p.bg = None;
+                match end {
+                    Ok(()) => {
+                        p.state = PbState::Still;
+                        say = Some("The recording ends here.".to_string());
+                    }
+                    Err(e) => {
+                        p.state = PbState::Failed(e.clone());
+                        say = Some(e);
+                    }
                 }
             }
-            if let (Some(e), true) = (err, w == self.pb_sel) {
-                self.toast(format!("No recording here: {e}"), MUTED);
+            let at = p.has_picture().then_some(p.at);
+            if picture.is_some() {
+                self.set_pb_picture(ctx, w, picture);
             }
-            if let Some(img) = newest {
-                let img = Arc::new(img);
-                match &mut self.pb_tex[w] {
-                    Some(t) => t.set(img.clone(), TextureOptions::LINEAR),
-                    slot @ None => *slot = Some(ctx.load_texture(format!("pb{w}"), img.clone(), TextureOptions::LINEAR)),
+            if selected {
+                self.pb_time = at.unwrap_or(self.pb_time);
+                if let Some(text) = say {
+                    self.pb_playing = false;
+                    self.toast(text, MUTED);
                 }
-                self.pb_img[w] = Some(img);
             }
         }
     }
@@ -185,6 +297,28 @@ impl App {
             });
     }
 
+    /// Days of a month with recordings, once the recorder has answered. Asked again now and then, as days are added.
+    fn recorded_days(&mut self, ctx: &egui::Context, y: i32, m: u32) -> Option<std::collections::BTreeSet<u32>> {
+        const AGAIN: f64 = 1800.0;
+        let id = self.pb_cams[self.pb_sel]?;
+        // Not before the password is known to be right: wrong tries lock the recorder.
+        let signed_in = self.netcams.get(&id).is_some_and(|n| matches!(n.status, Some(Ok(()))));
+        let DeviceKind::NetCamera { host, user, password, channel, .. } = self.device(id)?.kind.clone() else { return None };
+        let old = self.pb_days.get(&(id, y, m)).map(|d| d.0);
+        if signed_in && old.is_none_or(|t| !(0.0..AGAIN).contains(&(self.now - t))) {
+            let slot = self.pb_days.entry((id, y, m)).or_insert_with(|| (0.0, Default::default()));
+            slot.0 = self.now;
+            let (out, ctx) = (slot.1.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                if let Ok(d) = netcam::recorded_days(&host, &user, &password, channel, y, m) {
+                    *crate::video::lock(&out) = Some(d);
+                    ctx.request_repaint();
+                }
+            });
+        }
+        self.pb_days.get(&(id, y, m)).and_then(|d| crate::video::lock(&d.1).clone())
+    }
+
     fn ui_calendar(&mut self, ui: &mut Ui) {
         use chrono::{Datelike, NaiveDate};
         let (y, m) = self.pb_month;
@@ -214,6 +348,8 @@ impl App {
         let today = (self.now / 86400.0).floor() as i64;
         let cur = (self.pb_time / 86400.0).floor() as i64;
         let has_cam = self.pb_cams[self.pb_sel].and_then(|id| self.device(id)).map_or(false, |d| d.is_camera());
+        let net = self.is_net(self.pb_sel);
+        let days = if net { self.recorded_days(ui.ctx(), y, m) } else { None };
         let cw = ((ui.available_width() - 12.0) / 7.0).floor();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
@@ -235,19 +371,21 @@ impl App {
                     }
                     let i = idx - lead;
                     let day = first_day + i;
-                    let recorded = has_cam && day <= today && day > today - RECORDING_DAYS;
+                    // Recorders keep more or fewer days than the demo; any past day may be tried.
+                    let open = has_cam && day <= today && (net || day > today - RECORDING_DAYS);
+                    let recorded = open && if net { days.as_ref().is_some_and(|d| d.contains(&(i as u32 + 1))) } else { true };
                     let p = ui.painter();
                     if day == cur {
                         p.rect_filled(r, 6.0, ACCENT);
-                    } else if resp.hovered() && recorded {
+                    } else if resp.hovered() && open {
                         p.rect_filled(r, 6.0, Color32::from_gray(240));
                     }
-                    let col_t = if day == cur { Color32::WHITE } else if recorded { TEXT } else { Color32::from_gray(190) };
+                    let col_t = if day == cur { Color32::WHITE } else if open { TEXT } else { Color32::from_gray(190) };
                     p.text(r.center() - vec2(0.0, 3.0), Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(13.0), col_t);
                     if recorded {
                         p.circle_filled(r.center() + vec2(0.0, 9.0), 2.0, if day == cur { Color32::WHITE } else { BLUE });
                     }
-                    if resp.clicked() && recorded {
+                    if resp.clicked() && open {
                         let sod = (self.pb_time - cur as f64 * 86400.0).max(0.0);
                         self.pb_time = (day as f64 * 86400.0 + sod).min(self.now - 1.0);
                         self.pb_last_render = 0.0;
@@ -286,15 +424,22 @@ impl App {
                 self.pb_last_render = 0.0;
             }
             ui.label(RichText::new("Speed").color(MUTED));
-            ComboBox::from_id_salt("speed").width(70.0).selected_text(SPEEDS[self.pb_speed].1).show_ui(ui, |ui| {
-                for (i, (_, l)) in SPEEDS.iter().enumerate() {
-                    ui.selectable_value(&mut self.pb_speed, i, *l);
-                }
-            });
-            let img = self.pb_img[self.pb_sel].clone();
-            if ui.add_enabled(img.is_some(), Button::new("📷 Capture")).clicked() {
-                if let Some(img) = img {
-                    self.save_png(&img, "pb");
+            let fixed = self.pb_shows_recorder();
+            let speed = if fixed { DEFAULT_SPEED } else { self.pb_speed };
+            ui.add_enabled_ui(!fixed, |ui| {
+                ComboBox::from_id_salt("speed").width(70.0).selected_text(SPEEDS[speed].1).show_ui(ui, |ui| {
+                    for (i, (_, l)) in SPEEDS.iter().enumerate() {
+                        ui.selectable_value(&mut self.pb_speed, i, *l);
+                    }
+                });
+            })
+            .response
+            .on_hover_text(if fixed { "Recordings from the NVR play at normal speed only." } else { "Playback speed" });
+            // Only a picture whose time is known may be saved under that time.
+            let shot = self.pb_picture_time(self.pb_sel).zip(self.pb_img[self.pb_sel].clone());
+            if ui.add_enabled(shot.is_some(), Button::new("📷 Capture")).clicked() {
+                if let Some((at, img)) = shot {
+                    self.save_png(img, "pb", at);
                 }
             }
             ui.add_space(8.0);
@@ -320,22 +465,34 @@ impl App {
             let dev = self.pb_cams[k].and_then(|id| self.device(id)).cloned();
             let msg = match &dev {
                 None => "+  Select a camera on the right.",
-                Some(d) if !d.is_demo() => "No recording at this time.",
+                Some(d) if !d.is_demo() => "",
                 Some(_) if self.pb_time < oldest => "No videos on the specified day.",
                 _ => "No record file.",
             };
             let tex = self.pb_tex[k].clone();
             self.paint_video(ui, rect, tex.as_ref(), full_uv(), msg);
             let p = ui.painter_at(rect);
+            let at = self.pb_picture_time(k);
+            if self.is_net(k) && at.is_none() {
+                // What is on the screen is from another time.
+                p.rect_filled(rect, 0.0, Color32::from_black_alpha(190));
+                let (title, why) = match self.pb_net[k].as_ref().map(|n| &n.state) {
+                    Some(PbState::Failed(e)) => ("No picture from this time", e.as_str()),
+                    _ => (LOADING, ""),
+                };
+                p.text(rect.center() - vec2(0.0, 8.0), Align2::CENTER_CENTER, title, look::bold(15.0), Color32::from_gray(230));
+                let g = look::fitted(&p, why, FontId::proportional(13.0), Color32::from_gray(170), rect.width() - 24.0);
+                p.galley(rect.center() + vec2(-g.size().x / 2.0, 6.0), g, Color32::from_gray(170));
+            }
             if let Some(d) = &dev {
-                if tex.is_some() {
-                    p.text(rect.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, fmt_time(self.pb_time as i64, "%Y-%m-%d %H:%M:%S"), FontId::monospace(11.0), Color32::from_white_alpha(230));
+                if let Some(at) = at {
+                    p.text(rect.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, fmt_time(at as i64, "%Y-%m-%d %H:%M:%S"), FontId::monospace(11.0), Color32::from_white_alpha(230));
                 }
                 p.text(rect.left_bottom() + vec2(8.0, -6.0), Align2::LEFT_BOTTOM, &d.name, FontId::proportional(12.0), Color32::from_white_alpha(230));
-                if self.pb_speed != DEFAULT_SPEED {
+                if self.pb_speed != DEFAULT_SPEED && !self.pb_shows_recorder() {
                     p.text(rect.right_top() + vec2(-8.0, 6.0), Align2::RIGHT_TOP, SPEEDS[self.pb_speed].1, FontId::proportional(12.0), Color32::WHITE);
                 }
-                if !self.pb_playing && tex.is_some() {
+                if !self.pb_playing && at.is_some() {
                     p.circle_filled(rect.center(), 24.0, Color32::from_black_alpha(110));
                     p.text(rect.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, "▶", FontId::proportional(20.0), Color32::WHITE);
                 }
@@ -425,6 +582,7 @@ impl App {
             lx = g.left() - 20.0;
         }
 
+        self.pb_dragging = resp.dragged();
         if resp.dragged() {
             let dx = resp.drag_delta().x as f64;
             self.pb_time = (self.pb_time - dx / px_per_sec).min(self.now);
@@ -444,5 +602,50 @@ impl App {
                 self.pb_last_render = 0.0;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(state: PbState, streaming: bool) -> PbNet {
+        // An address nobody answers at: only the bookkeeping is looked at here.
+        let bg = streaming.then(|| crate::video::Background::start("rtsp://127.0.0.1:1/x".into(), false));
+        PbNet { dev: 1, hd: false, from: 100.0, at: 103.0, state, bg }
+    }
+
+    #[test]
+    fn pausing_hangs_up_and_keeps_the_picture() {
+        let mut p = window(PbState::Running, true);
+        assert_eq!(p.step(true, false), Step::Keep);
+        assert_eq!(p.step(false, false), Step::Hold);
+        p.hold();
+        assert!(p.bg.is_none() && p.has_picture());
+        assert_eq!(p.step(false, false), Step::Keep);
+        assert_eq!(p.step(true, true), Step::Start);
+    }
+
+    #[test]
+    fn a_picture_from_before_has_no_time() {
+        assert!(!window(PbState::Loading, true).has_picture());
+        assert!(!window(PbState::Failed("x".into()), false).has_picture());
+        // Paused, a new time still needs its one picture.
+        assert_eq!(window(PbState::Loading, false).step(false, false), Step::Start);
+        assert_eq!(window(PbState::Loading, true).step(false, false), Step::Keep);
+    }
+
+    #[test]
+    fn a_failed_recording_is_not_asked_for_again_and_again() {
+        let p = window(PbState::Failed("x".into()), false);
+        assert_eq!(p.step(true, false), Step::Keep);
+        assert_eq!(p.step(true, true), Step::Start);
+    }
+
+    #[test]
+    fn leaving_while_it_loads_starts_over_on_return() {
+        let mut p = window(PbState::Loading, true);
+        p.hold();
+        assert_eq!(p.step(true, true), Step::Start);
     }
 }
