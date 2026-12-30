@@ -242,7 +242,7 @@ impl App {
     // ------------------------------------------------------------ one camera
 
     /// Not heard from yet, as opposed to lost.
-    fn is_waiting(&self, d: &Device) -> bool {
+    pub(super) fn is_waiting(&self, d: &Device) -> bool {
         matches!(d.kind, DeviceKind::NetCamera { .. }) && self.netcams.get(&d.id).is_none_or(|n| n.status.is_none())
     }
 
@@ -262,6 +262,10 @@ impl App {
             ui.set_height(48.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close |= dark_button(ui, icons::X, "", "Back to all cameras (Esc)", true, false).clicked();
+                if self.saved.pin(d.id).is_some() && dark_button(ui, icons::PIN, "", "Show on the map", true, false).clicked() {
+                    self.close_viewer();
+                    self.show_on_map(d.id);
+                }
                 if dark_button(ui, icons::BACK, "Playback", "Watch the recording, from 5 minutes ago", true, false).clicked() {
                     self.close_viewer();
                     self.open_playback(d.id, self.now - 300.0);

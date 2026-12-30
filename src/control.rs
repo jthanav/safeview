@@ -19,6 +19,7 @@ const MAX_LINE: u64 = 64 * 1024;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum Screen {
+    Map,
     Home,
     Live,
     Playback,
