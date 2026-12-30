@@ -84,7 +84,14 @@ impl App {
     }
 
     pub(super) fn ui_lock_now(&mut self, ui: &mut Ui) {
-        if self.lock.enabled && ui.button("🔒 Lock").clicked() {
+        let (rect, resp) = ui.allocate_exact_size(vec2(72.0, 34.0), Sense::click());
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(rect, 10.0, look::SOFT);
+        }
+        look::icon(ui.painter(), icons::LOCK, rect.left_center() + vec2(16.0, 0.0), 17.0, MUTED);
+        ui.painter().text(rect.left_center() + vec2(30.0, 0.0), Align2::LEFT_CENTER, "Lock", look::bold(13.0), MUTED);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Lock"));
+        if resp.on_hover_text("Lock Vigil now").clicked() {
             self.lock.lock();
         }
     }
@@ -93,7 +100,8 @@ impl App {
         egui::CentralPanel::default().frame(Frame::default().fill(BG)).show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((ui.available_height() * 0.28).max(20.0));
-                ui.label(RichText::new("🔒").size(44.0).color(ACCENT));
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                look::icon(ui.painter(), icons::LOCK, r.center(), 44.0, ACCENT);
                 ui.label(RichText::new("Vigil is locked").size(22.0).strong().color(TEXT));
                 ui.add_space(8.0);
                 let wait = self.lock.wait_until - self.now;
@@ -118,9 +126,9 @@ impl App {
                     }
                 }
                 if wait > 0.0 {
-                    ui.label(RichText::new(format!("Too many wrong codes. Wait {:.0} s.", wait.ceil())).color(ACCENT));
+                    ui.label(RichText::new(format!("Too many wrong codes. Wait {:.0} s.", wait.ceil())).color(BAD));
                 } else if !self.lock.error.is_empty() {
-                    ui.label(RichText::new(&self.lock.error).color(ACCENT));
+                    ui.label(RichText::new(&self.lock.error).color(BAD));
                 }
                 ui.add_space(24.0);
                 if !self.lock.forgot {
@@ -151,8 +159,8 @@ impl App {
     /// Contents of the "App lock and passwords" card on the Me page.
     pub(super) fn ui_lock_settings(&mut self, ui: &mut Ui) {
         if let Some(e) = vault::problem() {
-            ui.label(RichText::new(format!("The password store of this computer could not be used, so passwords are not protected: {e}")).color(ACCENT));
-            ui.label(RichText::new("Close Vigil, open it again and choose Always Allow if asked.").color(ACCENT));
+            ui.label(RichText::new(format!("The password store of this computer could not be used, so passwords are not protected: {e}")).color(BAD));
+            ui.label(RichText::new("Close Vigil, open it again and choose Always Allow if asked.").color(BAD));
             return;
         }
         let on = self.lock.enabled;
@@ -198,7 +206,7 @@ impl App {
             }
         });
         if !self.lock.form_error.is_empty() {
-            ui.label(RichText::new(&self.lock.form_error).color(ACCENT));
+            ui.label(RichText::new(&self.lock.form_error).color(BAD));
         }
         if on {
             let mut mins = self.saved.settings.lock_after_mins;

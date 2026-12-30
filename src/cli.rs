@@ -153,7 +153,7 @@ fn plain(cmd: &str, v: &Value) -> String {
             }
             let yes = |b: &Value, y: &str, n: &str| if b == true { y.to_string() } else { n.to_string() };
             t += &format!("\nffmpeg: {}", yes(&v["ffmpeg"], "found", "not found (needed for clips and recordings)"));
-            t += &format!("\nCC.OS bills: {}", yes(&v["bills"], "key is set", "no key yet (Me › CC.OS)"));
+            t += &format!("\nCC.OS bills: {}", yes(&v["bills"], "key is set", "no key yet (Settings › CC.OS)"));
             t + &format!("\nSaved files: {}", s(&v["saved_files"]))
         }
         "cameras" => {

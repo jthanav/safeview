@@ -4,7 +4,7 @@ use super::*;
 impl App {
     pub(super) fn ui_home(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Home").size(24.0).strong().color(TEXT));
+            ui.label(RichText::new("Cameras").font(look::bold(22.0)).color(TEXT));
             ui.add_space(16.0);
             if ui.selectable_label(!self.home_favorites, "All devices").clicked() {
                 self.home_favorites = false;
@@ -13,11 +13,11 @@ impl App {
                 self.home_favorites = true;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(primary("+  Add Device")).clicked() {
+                if ui.add(primary("+  Add cameras")).clicked() {
                     self.add = Some(AddForm::new());
                 }
                 let cams = self.camera_ids();
-                if !cams.is_empty() && ui.button("📹  Live view of all cameras").clicked() {
+                if !cams.is_empty() && ui.button("Watch all live").clicked() {
                     self.show_in_live(&cams);
                     self.tab = Tab::Live;
                 }
@@ -77,7 +77,7 @@ impl App {
             ui.horizontal(|ui| {
                 let mode = self.saved.hub.mode;
                 let (col, title) = if self.alarm_zone.is_some() {
-                    (ACCENT, "Alarm".to_string())
+                    (BAD, "Alarm".to_string())
                 } else if let Some((m, _)) = self.arming {
                     (ORANGE, if m == HubMode::Disarmed { "Disarming…".into() } else { "Arming…".into() })
                 } else {
@@ -157,6 +157,9 @@ impl App {
             let vw = w - 20.0;
             ui.set_width(vw);
             let (rect, resp) = ui.allocate_exact_size(vec2(vw, vw * 9.0 / 16.0), Sense::click());
+            if ui.is_rect_visible(rect) {
+                self.cards_seen.insert(d.id);
+            }
             self.paint_video(ui, rect, tex.as_ref(), full_uv(), if online { "Loading…" } else { "Offline" });
             let p = ui.painter_at(rect);
             p.text(rect.left_top() + vec2(8.0, 6.0), Align2::LEFT_TOP, fmt_time(self.now as i64, "%H:%M:%S"), FontId::monospace(11.0), Color32::from_white_alpha(220));
@@ -183,14 +186,15 @@ impl App {
                     ui.painter().circle_filled(r.center(), 4.0, if online { GREEN } else { MUTED });
                 });
             });
-            let sub = if online { d.type_label().to_string() } else { format!("{} · {}", d.type_label(), status) };
+            let zone = self.saved.zone(d.id).to_string();
+            let sub = if online { if zone.is_empty() { d.type_label().to_string() } else { zone } } else { format!("{} · {}", d.type_label(), status) };
             ui.label(RichText::new(sub).size(12.0).color(MUTED));
             ui.horizontal(|ui| {
-                if ui.button("📹 Live View").clicked() {
+                if ui.button("Live").clicked() {
                     self.show_in_live(&[d.id]);
                     self.tab = Tab::Live;
                 }
-                let pb = ui.add_enabled(d.is_demo(), Button::new("⏪ Playback")).on_disabled_hover_text("Recordings are only available for demo cameras in this version.");
+                let pb = ui.button("⏪ Playback");
                 if pb.clicked() {
                     self.open_playback(d.id, self.now - 600.0);
                     self.pb_playing = false;
@@ -208,6 +212,6 @@ impl App {
             DeviceKind::NetCamera { host, user, password, channel, path } => Some((host.clone(), user.clone(), if crate::vault::is_sealed(password) { String::new() } else { password.clone() }, channel.to_string(), path.clone())),
             _ => None,
         };
-        self.dev_form = Some(DevForm { id, name: d.name, notify: d.notify, favorite: d.favorite, net, confirm_delete: false, error: String::new() });
+        self.dev_form = Some(DevForm { id, name: d.name, notify: d.notify, favorite: d.favorite, net, zone: self.saved.zone(id).to_string(), confirm_delete: false, error: String::new() });
     }
 }

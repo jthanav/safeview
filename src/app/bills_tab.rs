@@ -111,7 +111,7 @@ impl App {
             self.bills_load(ui.ctx());
         }
         let cams: Vec<Device> = self.saved.devices.iter().filter(|d| d.is_camera()).cloned().collect();
-        // Camera for the clip: the one chosen here, else the cashier camera from Me › CC.OS, else the first network camera.
+        // Camera for the clip: the one chosen here, else the cashier camera from Settings › CC.OS, else the first network camera.
         let cam = self
             .bills
             .cam
@@ -186,14 +186,14 @@ impl App {
         }
         ui.add_space(6.0);
         if self.saved.ccos.token.is_empty() {
-            ui.label(RichText::new("Please enter the CC.OS key in Me › CC.OS to see bills.").color(ACCENT));
-            if ui.button("Go to Me").clicked() {
+            ui.label(RichText::new("Please enter the CC.OS key in Settings › CC.OS to see bills.").color(BAD));
+            if ui.button("Open Settings").clicked() {
                 self.tab = Tab::Me;
             }
             return;
         }
         if !self.bills.error.is_empty() {
-            ui.label(RichText::new(&self.bills.error).color(ACCENT));
+            ui.label(RichText::new(&self.bills.error).color(BAD));
         }
         let open = match self.bills.view {
             BillView::All => self.all_bills(ui, cam),
@@ -227,7 +227,7 @@ impl App {
                         ui.label(RichText::new(money(b.total)).color(col));
                     });
                     ui.label(RichText::new(&b.cashier).color(col));
-                    ui.label(if b.cancelled { RichText::new("cancelled").size(11.0).color(ACCENT) } else { RichText::new("") });
+                    ui.label(if b.cancelled { RichText::new("cancelled").size(11.0).color(BAD) } else { RichText::new("") });
                     let can = cam.is_some() && at.is_some();
                     if ui.add_enabled(can, Button::new("▶ Clip")).on_hover_text("Open the camera at this bill").clicked() {
                         if let (Some(c), Some(t)) = (cam, at) {
@@ -250,7 +250,7 @@ impl App {
         let cc = &self.saved.ccos;
         ui.label(
             RichText::new(format!(
-                "{} cancelled · {} returned · {} discounts from {} % or {} baht (change in Me › CC.OS)",
+                "{} cancelled · {} returned · {} discounts from {} % or {} baht (change in Settings › CC.OS)",
                 count(CheckKind::Cancelled),
                 count(CheckKind::Returned),
                 count(CheckKind::Discount),
@@ -278,7 +278,7 @@ impl App {
                     let at = c.at_lsec();
                     ui.label(at.map(|t| fmt_time(t, "%H:%M:%S")).unwrap_or_default());
                     let col = match c.kind {
-                        CheckKind::Cancelled => ACCENT,
+                        CheckKind::Cancelled => BAD,
                         CheckKind::Returned => PURPLE,
                         CheckKind::Discount => ORANGE,
                     };

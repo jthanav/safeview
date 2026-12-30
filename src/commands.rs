@@ -438,7 +438,7 @@ fn find_spot(args: &Value, time_key: &str) -> Result<Spot, Fail> {
         let before = s.ccos.load_before_secs.max(0);
         return Ok(Spot { camera: camera.clone(), at: done - before, bill: Some(load_json(&s, &l)), before });
     }
-    let camera = asked.or_else(|| cashier_camera(&s)).ok_or_else(|| usage("No cashier camera is set. Choose it in Me › CC.OS, or give a camera."))?;
+    let camera = asked.or_else(|| cashier_camera(&s)).ok_or_else(|| usage("No cashier camera is set. Choose it in Settings › CC.OS, or give a camera."))?;
     let (day, list) = fetch_bills(&s, args, &no)?;
     let b = pick_bill(list, &no, &day)?;
     let closed = b.at_lsec().ok_or_else(|| no_data("CC.OS gave no time for that bill."))?;

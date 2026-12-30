@@ -78,7 +78,7 @@ impl App {
                     if ui.add_enabled(can_play, primary("⏪ Play recording")).clicked() {
                         self.open_playback(m.device_id, m.at as f64 - 3.0);
                     }
-                    if can_play && ui.button("📹 Live View").clicked() {
+                    if can_play && ui.button("Live").clicked() {
                         self.show_in_live(&[m.device_id]);
                         self.tab = Tab::Live;
                     }
